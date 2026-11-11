@@ -1,7 +1,10 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import Anthropic from "@anthropic-ai/sdk";
-import { collectContext, DEFAULT_RULES, fsIncludeHost, initParser, RULE_NAMES, simplify, type Level, type ProjectContext, type RuleOptions } from "./engine";
+import {
+  collectContext, DEFAULT_RULES, enclosingDefinition, extractLines, fsIncludeHost, initParser, pseudoSymbols, RULE_NAMES, simplify, toMarkdown,
+  type Level, type ProjectContext, type PseudoSymbol, type RuleOptions,
+} from "./engine";
 import { generateOutline, OutlineRefused } from "./outline";
 
 const SCHEME = "simplecode";
@@ -21,6 +24,10 @@ interface View {
   lineMap: number[];
   /** Lines of the simplified view that are shown as written. */
   fallbackLines: number[];
+  /** What the rules did to each line of the simplified view. */
+  notes: Record<number, string[]>;
+  /** Set for a view of part of the file: the zero-based source lines it shows. */
+  range?: { startLine: number; endLine: number };
   /** Headers whose declarations were used for the current text. */
   headers: string[];
   /** Outline cache, valid while the source text is unchanged. */
@@ -146,13 +153,16 @@ async function render(viewUri: vscode.Uri, level: Level): Promise<void> {
     view.text = `// AI-written outline. It describes intent and may be wrong; check levels 1-2 for the exact logic.\n\n${result.text}`;
     view.lineMap = [0, 0, ...result.lineMap];
     view.fallbackLines = [];
+    view.notes = {};
   } else {
     try {
       const context = projectContext(sourceDoc);
-      const result = simplify(sourceText, level, { rules: rules(), context });
+      const whole = simplify(sourceText, level, { rules: rules(), context });
+      const result = view.range ? extractLines(whole, view.range.startLine, view.range.endLine) : whole;
       view.text = result.text;
       view.lineMap = result.lineMap;
       view.fallbackLines = result.fallbackLines;
+      view.notes = result.notes;
       view.headers = context?.files ?? [];
     } catch (err) {
       void vscode.window.showErrorMessage(`Simple Code could not simplify this file: ${(err as Error).message}`);
@@ -235,7 +245,7 @@ async function openView(): Promise<void> {
   const viewUri = viewUriFor(source);
   const key = viewUri.toString();
   if (!views.has(key)) {
-    views.set(key, { source, level: 2, text: "", lineMap: [], fallbackLines: [], headers: [] });
+    views.set(key, { source, level: 2, text: "", lineMap: [], fallbackLines: [], notes: {}, headers: [] });
   }
   const level = toLevel(config().get<number>("defaultLevel", 2));
   // Open with a deterministic level first so the panel never sits empty waiting on the network.
@@ -274,6 +284,191 @@ async function setLevel(level?: Level): Promise<void> {
   await render(target.uri, level);
   const sourceEditor = findEditor(target.view.source);
   if (sourceEditor) syncScroll(sourceEditor, true);
+}
+
+/**
+ * Shows the simplified form of the selected lines (or, with nothing selected, of the
+ * function or type around the cursor) in a peek window under the cursor.
+ */
+async function simplifySelection(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.document.uri.scheme === SCHEME) return;
+  if (!isCpp(editor.document)) {
+    void vscode.window.showWarningMessage("Simple Code currently understands C and C++ files only.");
+    return;
+  }
+  const sel = editor.selection;
+  let range: { startLine: number; endLine: number } | undefined;
+  if (sel.isEmpty) {
+    range = enclosingDefinition(editor.document.getText(), sel.active.line);
+    if (!range) {
+      void vscode.window.showInformationMessage("Simple Code: put the cursor inside a function or type, or select the lines to simplify.");
+      return;
+    }
+  } else {
+    // A selection that ends at the start of a line does not include that line.
+    const endLine = sel.end.character === 0 && sel.end.line > sel.start.line ? sel.end.line - 1 : sel.end.line;
+    range = { startLine: sel.start.line, endLine };
+  }
+  // Use the level of the open view if there is one. The outline level needs the whole file.
+  const open = views.get(viewUriFor(editor.document.uri).toString());
+  const wanted = open ? open.level : toLevel(config().get<number>("defaultLevel", 2));
+  const level: Level = wanted === 3 ? 2 : wanted;
+
+  const source = editor.document.uri;
+  const base = path.basename(source.path);
+  const viewUri = vscode.Uri.from({
+    scheme: SCHEME,
+    path: `/${base} lines ${range.startLine + 1}-${range.endLine + 1} (${levelLabel(level)})`,
+    query: `${source.toString()}#${range.startLine}-${range.endLine}`,
+  });
+  views.set(viewUri.toString(), { source, level, text: "", lineMap: [], fallbackLines: [], notes: {}, headers: [], range });
+  await render(viewUri, level);
+  const view = views.get(viewUri.toString());
+  if (!view?.text.trim()) {
+    views.delete(viewUri.toString());
+    void vscode.window.showInformationMessage("Simple Code: these lines contain nothing to show at this level (for example only includes or blank lines).");
+    return;
+  }
+  await vscode.workspace.openTextDocument(viewUri);
+  await render(viewUri, level); // applies the language now that the document exists
+  await vscode.commands.executeCommand(
+    "editor.action.peekLocations",
+    source,
+    new vscode.Position(range.endLine, 0),
+    [new vscode.Location(viewUri, new vscode.Position(0, 0))],
+    "peek",
+  );
+}
+
+// ---------------------------------------------------------------- export
+
+function exportNames(view: View): { title: string; language: string; extension: string } {
+  const code = view.level === 1 || view.level === 1.5;
+  const title = path.basename(view.source.path) + (view.range ? ` (lines ${view.range.startLine + 1}-${view.range.endLine + 1})` : "");
+  return { title, language: code ? "cpp" : "text", extension: code ? path.extname(view.source.path) || ".cpp" : ".txt" };
+}
+
+async function markdownFor(view: View): Promise<string> {
+  const sourceDoc = await vscode.workspace.openTextDocument(view.source);
+  const original = view.range
+    ? sourceDoc.getText(new vscode.Range(view.range.startLine, 0, view.range.endLine + 1, 0))
+    : sourceDoc.getText();
+  const { title, language } = exportNames(view);
+  return toMarkdown(view.text, { title, levelName: `${LEVEL_NAMES[view.level]} (Simple Code ${levelLabel(view.level)})`, language, original });
+}
+
+async function exportView(how?: "copy" | "copyMarkdown" | "save" | "saveMarkdown"): Promise<void> {
+  const target = viewForEditor(vscode.window.activeTextEditor);
+  if (!target) {
+    void vscode.window.showInformationMessage("Simple Code: open the simplified view first, then export it.");
+    return;
+  }
+  const { view } = target;
+  if (!how) {
+    const pick = await vscode.window.showQuickPick(
+      [
+        { label: "Copy", detail: "The simplified text, to the clipboard.", how: "copy" as const },
+        { label: "Copy as Markdown", detail: "Simplified text and the original, as Markdown code blocks.", how: "copyMarkdown" as const },
+        { label: "Save As…", detail: "The simplified text, to a file.", how: "save" as const },
+        { label: "Save as Markdown…", detail: "Simplified text and the original, as a .md file.", how: "saveMarkdown" as const },
+      ],
+      { title: `Export ${levelLabel(view.level)} view` },
+    );
+    if (!pick) return;
+    how = pick.how;
+  }
+  const markdown = how === "copyMarkdown" || how === "saveMarkdown";
+  const text = markdown ? await markdownFor(view) : view.text;
+  if (how === "copy" || how === "copyMarkdown") {
+    await vscode.env.clipboard.writeText(text);
+    void vscode.window.showInformationMessage(`Simple Code: copied the ${levelLabel(view.level)} view${markdown ? " as Markdown" : ""}.`);
+    return;
+  }
+  const { extension } = exportNames(view);
+  const stem = view.source.path.replace(/\.[^./]+$/, "");
+  const suffix = markdown ? ".simplified.md" : view.level === 1 || view.level === 1.5 ? `.simplified${extension}` : view.level === 3 ? ".outline.txt" : ".pseudo.txt";
+  const destination = await vscode.window.showSaveDialog({
+    defaultUri: view.source.scheme === "file" ? view.source.with({ path: stem + suffix }) : undefined,
+    filters: markdown ? { Markdown: ["md"] } : { Text: [extension.slice(1), "txt"] },
+    title: "Save simplified view",
+  });
+  if (!destination) return;
+  if (destination.toString() === view.source.toString()) {
+    void vscode.window.showErrorMessage("Simple Code never overwrites the original file. Choose another name.");
+    return;
+  }
+  await vscode.workspace.fs.writeFile(destination, Buffer.from(text, "utf8"));
+  void vscode.window.showInformationMessage(`Simple Code: saved ${path.basename(destination.path)}.`);
+}
+
+// ---------------------------------------------------------------- hover and outline
+
+/** Hovering a simplified line shows the original it came from and the rules that produced it. */
+async function hover(doc: vscode.TextDocument, position: vscode.Position): Promise<vscode.Hover | undefined> {
+  const view = views.get(doc.uri.toString());
+  if (!view || !doc.lineAt(position.line).text.trim()) return undefined;
+  const start = view.lineMap[position.line];
+  if (start === undefined) return undefined;
+  const sourceDoc = await vscode.workspace.openTextDocument(view.source);
+  // The original runs up to the source line the next part of the view comes from.
+  let end = start;
+  if (view.level !== 1) {
+    const next = view.lineMap.slice(position.line + 1).find((l) => l > start);
+    const limit = view.range ? view.range.endLine : sourceDoc.lineCount - 1;
+    end = Math.min(next === undefined ? limit : next - 1, limit, start + 11);
+    while (end > start && !sourceDoc.lineAt(end).text.trim()) end--;
+    // A blank line in the original ends the statement.
+    for (let l = start + 1; l <= end; l++) {
+      if (!sourceDoc.lineAt(l).text.trim()) {
+        end = l - 1;
+        break;
+      }
+    }
+  }
+  if (start >= sourceDoc.lineCount) return undefined;
+  const lines: string[] = [];
+  for (let l = start; l <= Math.min(end, sourceDoc.lineCount - 1); l++) lines.push(sourceDoc.lineAt(l).text);
+  const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => /^\s*/.exec(l)![0].length));
+  const original = lines.map((l) => l.slice(Number.isFinite(indent) ? indent : 0)).join("\n");
+
+  const md = new vscode.MarkdownString();
+  md.appendMarkdown(`**Original** · ${path.basename(view.source.path)}:${start + 1}${end > start ? `-${end + 1}` : ""}\n`);
+  md.appendCodeblock(original, "cpp");
+  const notes = view.notes[position.line] ?? [];
+  if (view.level === 3) md.appendMarkdown("\nWritten by Claude from these lines; it describes intent and may be wrong.");
+  else if (notes.length) md.appendMarkdown(`\n**Rules applied**\n\n${notes.map((n) => `- ${n.replace(/([<>*_\`])/g, "\\$1")}`).join("\n")}`);
+  if (view.level !== 3 && view.fallbackLines.includes(position.line)) md.appendMarkdown("\n\n$(warning) Part of this line is shown as written: no rule matched it.");
+  md.supportThemeIcons = true;
+  return new vscode.Hover(md);
+}
+
+const SYMBOL_KINDS: Record<PseudoSymbol["kind"], vscode.SymbolKind> = {
+  class: vscode.SymbolKind.Class,
+  function: vscode.SymbolKind.Function,
+  constructor: vscode.SymbolKind.Constructor,
+  field: vscode.SymbolKind.Field,
+  enum: vscode.SymbolKind.Enum,
+  constant: vscode.SymbolKind.Constant,
+  type: vscode.SymbolKind.TypeParameter,
+  operator: vscode.SymbolKind.Operator,
+};
+
+/** Outline, breadcrumbs and sticky scroll for the pseudocode view. */
+function documentSymbols(doc: vscode.TextDocument): vscode.DocumentSymbol[] {
+  const convert = (s: PseudoSymbol): vscode.DocumentSymbol => {
+    const heading = doc.lineAt(s.line);
+    const symbol = new vscode.DocumentSymbol(
+      s.name,
+      s.detail,
+      SYMBOL_KINDS[s.kind],
+      new vscode.Range(s.line, 0, s.endLine, doc.lineAt(s.endLine).text.length),
+      new vscode.Range(s.line, heading.firstNonWhitespaceCharacterIndex, s.line, heading.text.length),
+    );
+    symbol.children = s.children.map(convert);
+    return symbol;
+  };
+  return pseudoSymbols(doc.getText()).map(convert);
 }
 
 // ---------------------------------------------------------------- scroll and cursor sync
@@ -385,6 +580,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("simpleCode.level1plus", () => setLevel(1.5)),
     vscode.commands.registerCommand("simpleCode.level2", () => setLevel(2)),
     vscode.commands.registerCommand("simpleCode.nextUnsimplified", nextUnsimplified),
+    vscode.commands.registerCommand("simpleCode.simplifySelection", simplifySelection),
+    vscode.commands.registerCommand("simpleCode.export", () => exportView()),
+    vscode.commands.registerCommand("simpleCode.copy", () => exportView("copy")),
+    vscode.languages.registerHoverProvider({ scheme: SCHEME }, { provideHover: hover }),
+    vscode.languages.registerDocumentSymbolProvider({ scheme: SCHEME, language: "simplecode-pseudo" }, { provideDocumentSymbols: documentSymbols }),
     vscode.window.onDidChangeVisibleTextEditors(() => {
       for (const key of views.keys()) markUnsimplified(vscode.Uri.parse(key));
     }),

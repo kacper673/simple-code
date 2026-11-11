@@ -11,7 +11,7 @@
  *  - macros that are redefined or `#undef`ed in the same file;
  *  - uses whose argument list spans several lines.
  */
-import type { MacroDef } from "./options";
+import { addNote, type MacroDef, type Notes } from "./options";
 
 const MAX_BODY = 240;
 const MAX_DEPTH = 8;
@@ -158,6 +158,8 @@ export interface Expansion {
   expanded: Set<string>;
   /** Names of the macros that had a use left as written. */
   skippedNames: Set<string>;
+  /** Which macros were expanded on each line. */
+  notes: Notes;
 }
 
 interface Entry {
@@ -205,7 +207,8 @@ export function expandMacros(source: string, external: MacroDef[] = []): Expansi
   const skipped = new Set<number>();
   const expanded = new Set<string>();
   const skippedNames = new Set<string>();
-  if (table.size === 0) return { text: source, skippedLines: [], expanded, skippedNames };
+  const notes: Notes = new Map();
+  if (table.size === 0) return { text: source, skippedLines: [], expanded, skippedNames, notes };
 
   let topLine = 0; // line of the outermost macro use being expanded
   const expand = (text: string, base: number, active: string[], top: boolean): string => {
@@ -279,6 +282,7 @@ export function expandMacros(source: string, external: MacroDef[] = []): Expansi
       }
       if (active.length < MAX_DEPTH) replacement = expand(replacement, Number.MAX_SAFE_INTEGER, [...active, name], false);
       expanded.add(name);
+      addNote(notes, topLine, `expanded macro ${name}`);
       replacement = unwrapDoWhile(replacement);
       out += text.slice(pos, t.start) + replacement;
       pos = end;
@@ -289,5 +293,5 @@ export function expandMacros(source: string, external: MacroDef[] = []): Expansi
   };
 
   const text = expand(source, 0, [], true);
-  return { text, skippedLines: [...skipped].sort((a, b) => a - b), expanded, skippedNames };
+  return { text, skippedLines: [...skipped].sort((a, b) => a - b), expanded, skippedNames, notes };
 }

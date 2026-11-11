@@ -77,5 +77,5 @@ export function parseOutline(raw: string): Rendered {
     }
     lineMap.push(current);
   }
-  return { text: lines.join("\n") + "\n", lineMap, fallbackLines: [] };
+  return { text: lines.join("\n") + "\n", lineMap, fallbackLines: [], notes: {} };
 }

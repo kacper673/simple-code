@@ -32,6 +32,16 @@ A line that no rule could simplify is marked with a coloured bar in the simplifi
 
 The two panes scroll together, and the line under the cursor is highlighted in the other pane. Levels 1, 1+ and 2 update as you type.
 
+In the simplified view:
+
+- **Hover** a line to see the original lines it came from and the rules that produced it ("removed std::", "any_of shown as a loop").
+- **Outline, breadcrumbs and folding** work in the pseudocode view: classes, functions, fields, enums and constants are listed, nested as in the code.
+- **Export** from the `...` menu of the view or "Simple Code: Export Simplified View…": copy the text, copy it as Markdown together with the original, or save either to a file. "Simple Code: Copy Simplified View" is also in the view's context menu. The original file is never a valid save target.
+
+Without opening the side view:
+
+- **Peek** with `Ctrl+Alt+P` (or "Peek Simplified Selection or Function" in the editor context menu): shows the simplified form of the selected lines in a peek window under them. With nothing selected it takes the function or type around the cursor. It uses the level of the open view, otherwise `simpleCode.defaultLevel`; the outline level is replaced by pseudocode here, because it works on whole files. Hover and export work in the peeked text too.
+
 For level 3, run "Simple Code: Set Anthropic API Key" once (stored in VS Code secret storage), or set `ANTHROPIC_API_KEY` before starting VS Code.
 
 ## Settings
@@ -65,15 +75,16 @@ Level 2 always starts from fully decluttered code, so apart from the two rules m
 
 ## Development
 
-- `npm test`: rule regression checks for levels 1, 1+ and 2, macros, templates, rule switches and header lookup.
+- `npm test`: rule regression checks for levels 1, 1+ and 2, macros, templates, rule switches, header lookup, and the data behind hover, outline, peek and export.
 - `npm run smoke`: opens the extension in an isolated VS Code instance and checks the side panel, level switching, scroll sync and live update.
 - `npm run simplify -- samples/inventory.cpp 1.5 --map`: print a level (`1`, `1.5` or `2`) to the terminal with source line numbers; `!` marks lines shown as written. `--no-<rule>` switches a rule off (`--no-dropConst`), `-I <dir>` adds a header directory.
 
-Layout: `src/engine/` is the editor-independent simplifier (`macros.ts`, `level1.ts`, `idioms.ts` for level 1+, `level2.ts`, `context.ts` for header lookup, `options.ts` for the rule switches), `src/outline.ts` is the Claude call, `src/extension.ts` is the VS Code side.
+Layout: `src/engine/` is the editor-independent simplifier (`macros.ts`, `level1.ts`, `idioms.ts` for level 1+, `level2.ts`, `context.ts` for header lookup, `options.ts` for the rule switches, `views.ts` for symbols, selections and Markdown export), `src/outline.ts` is the Claude call, `src/extension.ts` is the VS Code side.
 
 ## Known limits
 
 - Headers are read for names only, not compiled: system headers, include paths from a build system, and `#if` branches are not evaluated. A variable's type is looked up by name alone, so two variables with the same name and different types in different scopes can be confused; a rewrite that depends on a type (spelling out a binding) is only made for pair, tuple, map and set types.
 - Macros are expanded on one line only, and not when they use `#`, `##` or variadic arguments. Template bodies are simplified like any other code, but template metaprogramming (partial specialisation tricks, SFINAE beyond `enable_if`) is shown as written.
 - Level 1+ rewrites an algorithm call only when it is a whole statement in a block and the lambda is a single `return`; calls inside conditions are left alone. The algorithm names are matched without checking that they are the `std` ones.
+- A peeked selection is a snapshot: it does not follow later edits to the file.
 - Level 1 turns `shared_ptr<T>` into `T*` and drops `const`; it is for reading, not compiling. Both can be switched off.

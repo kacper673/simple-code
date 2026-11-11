@@ -3,12 +3,13 @@ import { rewriteIdioms } from "./idioms";
 import { declutter } from "./level1";
 import { toPseudocode, type Rendered } from "./level2";
 import { expandMacros } from "./macros";
-import { DEFAULT_RULES, emptyContext, mergeContext, type ProjectContext, type RuleOptions, type SimplifyOptions } from "./options";
+import { addNote, DEFAULT_RULES, emptyContext, mergeContext, type Notes, type ProjectContext, type RuleOptions, type SimplifyOptions } from "./options";
 
 export { initParser } from "./parser";
 export { collectContext, summarize } from "./context";
 export { fsIncludeHost } from "./host";
 export { DEFAULT_RULES, RULE_NAMES } from "./options";
+export { enclosingDefinition, extractLines, pseudoSymbols, toMarkdown, type PseudoSymbol } from "./views";
 export type { IncludeHost, ProjectContext, Rendered, RuleOptions, SimplifyOptions };
 
 /** 1 declutter, 1.5 idioms ("L1+"), 2 pseudocode, 3 outline (AI). */
@@ -32,7 +33,17 @@ export function simplify(source: string, level: DeterministicLevel, options: Sim
 
   const macros = rules.expandMacros
     ? expandMacros(normalized, options.context?.macros ?? [])
-    : { text: normalized, skippedLines: [] as number[], expanded: new Set<string>(), skippedNames: new Set<string>() };
+    : { text: normalized, skippedLines: [] as number[], expanded: new Set<string>(), skippedNames: new Set<string>(), notes: new Map() as Notes };
+
+  /** Notes of the line-preserving steps, re-keyed from source lines to output lines. */
+  const outputNotes = (lineMap: number[], bySource: Notes[], own: Record<number, string[]> = {}): Record<number, string[]> => {
+    const merged: Notes = new Map();
+    lineMap.forEach((src, i) => {
+      for (const notes of bySource) for (const note of notes.get(src) ?? []) addNote(merged, i, note);
+      for (const note of own[i] ?? []) addNote(merged, i, note);
+    });
+    return Object.fromEntries(merged);
+  };
 
   if (level === 2) {
     const decluttered = declutter(macros.text, { rules: { ...DEFAULT_RULES, expandMacros: rules.expandMacros }, namespaces: context.namespaces });
@@ -54,17 +65,24 @@ export function simplify(source: string, level: DeterministicLevel, options: Sim
     lineMap.forEach((src, i) => {
       if (unexpanded.has(src) && names.test(shown[i] ?? "")) fallback.add(i);
     });
-    return { ...rendered, lineMap, fallbackLines: [...fallback].sort((x, y) => x - y) };
+    return {
+      ...rendered,
+      lineMap,
+      fallbackLines: [...fallback].sort((x, y) => x - y),
+      notes: outputNotes(lineMap, [macros.notes, loops.notes], rendered.notes),
+    };
   }
 
   const decluttered = declutter(macros.text, { rules, namespaces: context.namespaces });
   const skipped = new Set([...macros.skippedLines, ...decluttered.skippedLines]);
   if (level === 1) {
     const lineCount = decluttered.text.split("\n").length;
+    const lineMap = Array.from({ length: lineCount }, (_, i) => i);
     return {
       text: decluttered.text,
-      lineMap: Array.from({ length: lineCount }, (_, i) => i),
+      lineMap,
       fallbackLines: [...skipped].sort((a, b) => a - b),
+      notes: outputNotes(lineMap, [macros.notes, decluttered.notes]),
     };
   }
   const idioms = rewriteIdioms(decluttered.text, rules, context);
@@ -72,6 +90,7 @@ export function simplify(source: string, level: DeterministicLevel, options: Sim
     text: idioms.text,
     lineMap: idioms.lineMap,
     fallbackLines: idioms.lineMap.flatMap((src, i) => (skipped.has(src) ? [i] : [])),
+    notes: outputNotes(idioms.lineMap, [macros.notes, decluttered.notes, idioms.notes]),
   };
 }
 

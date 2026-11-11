@@ -17,12 +17,15 @@ export interface Rendered {
   lineMap: number[];
   /** Zero-based output lines that are shown as written because no rule recognised them. */
   fallbackLines: number[];
+  /** What the rules did to produce each output line, by zero-based output line. */
+  notes: Record<number, string[]>;
 }
 
 interface Line {
   text: string;
   src: number;
   fallback?: boolean;
+  notes?: string[];
 }
 
 export interface PseudocodeOptions {
@@ -187,6 +190,12 @@ class Renderer {
   private pending: { texts: string[]; src: number } | null = null;
   /** An expression rendered since the last emitted line had no rule. */
   private unknown = false;
+  /** Rules used since the last emitted line. */
+  private noted: string[] = [];
+
+  private note(text: string): void {
+    if (!this.noted.includes(text)) this.noted.push(text);
+  }
 
   constructor(
     private readonly src: string,
@@ -207,6 +216,7 @@ class Renderer {
       text: out.map((l) => l.text).join("\n") + "\n",
       lineMap: out.map((l) => l.src),
       fallbackLines: out.flatMap((l, i) => (l.fallback ? [i] : [])),
+      notes: Object.fromEntries(out.flatMap((l, i) => (l.notes ? [[i, l.notes]] : []))),
     };
   }
 
@@ -221,8 +231,14 @@ class Renderer {
 
   private emit(indent: number, text: string, node: Node): void {
     this.flushPending(indent);
-    this.lines.push({ text: INDENT.repeat(indent) + text, src: node.startPosition.row, fallback: this.unknown || undefined });
+    this.lines.push({
+      text: INDENT.repeat(indent) + text,
+      src: node.startPosition.row,
+      fallback: this.unknown || undefined,
+      notes: this.noted.length ? this.noted : undefined,
+    });
     this.unknown = false;
+    this.noted = [];
   }
 
   private blank(node: Node, atEnd = false): void {
@@ -236,6 +252,7 @@ class Renderer {
     fn();
     const got = this.lines.map((l) => l.text.trim()).filter(Boolean);
     if (this.lines.some((l) => l.fallback)) this.unknown = true; // carried to the line the captured text ends up on
+    for (const l of this.lines) for (const n of l.notes ?? []) this.note(n);
     this.lines = saved;
     return got;
   }
@@ -397,6 +414,7 @@ class Renderer {
       if (condition) constraints.push(humanConstraint(condition));
     }
     const out: string[] = [];
+    this.note("template parameters in plain words");
     if (parts.length) out.push(`for any ${parts.join(", ")}`);
     else if (list && constraints.length === 0) out.push("special case for these types");
     if (constraints.length) out.push(`requires ${constraints.join(" and ")}`);
@@ -700,6 +718,7 @@ class Renderer {
     const update = n.childForFieldName("update");
     const header = this.countingLoop(init, cond, update);
     if (header) {
+      this.note(header.startsWith("for each") ? "iterator loop shown as for each" : "counting loop shown as a range");
       this.emit(indent, header, n);
     } else {
       const initText = !init ? "" : init.type === "declaration" ? this.declLines(init).join(", ") : this.statementExpr(init);
@@ -1051,6 +1070,7 @@ class Renderer {
         const type = n.childForFieldName("type")?.text.trim() ?? "";
         if (!value) return n.text;
         // Converting to a number type changes the value, so it stays visible.
+        if (!ARITHMETIC.test(type)) this.note("cast removed");
         return ARITHMETIC.test(type) ? `${humanType(type)}(${this.unparen(this.ex(value))})` : this.ex(value);
       }
       case "compound_literal_expression": {
@@ -1099,6 +1119,7 @@ class Renderer {
           .slice(1)
           .filter((c) => !/^(endl|flush|"\\n"|'\\n')$/.test(c.text))
           .map((c) => this.ex(c).replace(/^"(.*)\\n"$/, '"$1"'));
+        this.note("stream output shown as print");
         return `${head === "cout" ? "print" : "print error"} ${items.join(", ") || "newline"}`;
       }
       if (op === ">>" && head === "cin") return `read ${chain.slice(1).map((c) => this.ex(c)).join(", ")}`;
@@ -1111,6 +1132,7 @@ class Renderer {
         if (!end || !/^c?end$/.test(end.method)) continue;
         const find = this.methodCall(a);
         if (find && find.method === "find" && find.object === end.object && find.args.length === 1) {
+          this.note("find(...) compared with end() shown as in / not in");
           return `${this.ex(find.args[0])} ${op === "!=" ? "in" : "not in"} ${find.object}`;
         }
         if (a.type === "call_expression" && /(^|::)find$/.test(a.childForFieldName("function")?.text ?? "")) {
@@ -1137,51 +1159,64 @@ class Renderer {
     if (m) {
       const o = m.object;
       const none = args.length === 0;
-      switch (m.method) {
-        case "size":
-        case "length":
-          if (none) return `length(${o})`;
-          break;
-        case "empty":
-          if (none) return `${o} is empty`;
-          break;
-        case "push_back":
-        case "emplace_back":
-          return `${o}.append(${args.join(", ")})`;
-        case "push_front":
-        case "emplace_front":
-          return `${o}.prepend(${args.join(", ")})`;
-        case "pop_back":
-          if (none) return `${o}.remove_last()`;
-          break;
-        case "pop_front":
-          if (none) return `${o}.remove_first()`;
-          break;
-        case "front":
-          if (none) return `${o}.first`;
-          break;
-        case "back":
-          if (none) return `${o}.last`;
-          break;
-        case "at":
-          if (args.length === 1) return `${o}[${args[0]}]`;
-          break;
-        case "contains":
-          if (args.length === 1) return `${args[0]} in ${o}`;
-          break;
-        case "emplace":
-          return `${o}.insert(${args.join(", ")})`;
-        case "erase":
-          return `${o}.remove(${args.join(", ")})`;
-        case "c_str":
-        case "get":
-        case "lock":
-          if (none) return o;
-          break;
+      const plain = this.plainMethod(m.method, o, args, none);
+      if (plain !== null) {
+        this.note(`${m.method}() shown in plain words`);
+        return plain;
       }
       return `${o}.${m.method}(${args.join(", ")})`;
     }
+    return this.freeCall(fn, args);
+  }
 
+  /** Container methods with an everyday name; null for any other method. */
+  private plainMethod(method: string, o: string, args: string[], none: boolean): string | null {
+    switch (method) {
+    case "size":
+    case "length":
+      if (none) return `length(${o})`;
+      break;
+    case "empty":
+      if (none) return `${o} is empty`;
+      break;
+    case "push_back":
+    case "emplace_back":
+      return `${o}.append(${args.join(", ")})`;
+    case "push_front":
+    case "emplace_front":
+      return `${o}.prepend(${args.join(", ")})`;
+    case "pop_back":
+      if (none) return `${o}.remove_last()`;
+      break;
+    case "pop_front":
+      if (none) return `${o}.remove_first()`;
+      break;
+    case "front":
+      if (none) return `${o}.first`;
+      break;
+    case "back":
+      if (none) return `${o}.last`;
+      break;
+    case "at":
+      if (args.length === 1) return `${o}[${args[0]}]`;
+      break;
+    case "contains":
+      if (args.length === 1) return `${args[0]} in ${o}`;
+      break;
+    case "emplace":
+      return `${o}.insert(${args.join(", ")})`;
+    case "erase":
+      return `${o}.remove(${args.join(", ")})`;
+    case "c_str":
+    case "get":
+    case "lock":
+      if (none) return o;
+      break;
+    }
+    return null;
+  }
+
+  private freeCall(fn: Node, args: string[]): string {
     if (fn.type === "template_function") {
       const name = fn.childForFieldName("name")?.text ?? "";
       const targ = fn.childForFieldName("arguments")?.namedChild(0);

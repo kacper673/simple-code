@@ -1,6 +1,7 @@
 {
   "comments": { "lineComment": "//" },
   "brackets": [["(", ")"], ["[", "]"]],
+  "folding": { "offSide": true },
   "indentationRules": {
     "increaseIndentPattern": ":\\s*$",
     "decreaseIndentPattern": "^\\s*(else|on error|case)\\b"

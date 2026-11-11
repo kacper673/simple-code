@@ -11,19 +11,23 @@
  * exactly; everything else is left as it was. Lines can be added or merged, so the
  * result carries a line map back to the input.
  */
-import type { ProjectContext, RuleOptions } from "./options";
+import { addNote, type Notes, type ProjectContext, type RuleOptions } from "./options";
 import { parse, walk, type Node } from "./parser";
 
 interface Edit {
   start: number;
   end: number;
   text: string;
+  /** What the rewrite does, set on the first edit of a rewrite. */
+  label?: string;
 }
 
 export interface IdiomResult {
   text: string;
   /** lineMap[i] = zero-based input line that output line i came from. */
   lineMap: number[];
+  /** What was rewritten, by input line. */
+  notes: Notes;
 }
 
 const MAX_PASSES = 4;
@@ -62,6 +66,11 @@ function negate(cond: string): string {
 
 class Rewriter {
   private groups: Edit[][] = [];
+
+  private add(label: string, edits: Edit[]): void {
+    edits[0].label = label;
+    this.groups.push(edits);
+  }
   private readonly unit: string;
 
   constructor(
@@ -188,7 +197,7 @@ class Rewriter {
         return false; // the iterator itself is needed (erase, arithmetic, comparison)
       }
     }
-    this.groups.push(edits);
+    this.add("iterator loop shown as range-for", edits);
     return true;
   }
 
@@ -227,7 +236,7 @@ class Rewriter {
     // The container must not be touched in any other way (it could change size).
     const covered = (u: Node) => edits.some((e) => e.start <= u.startIndex && u.endIndex <= e.end);
     if (!this.uses(body, size.object).every(covered)) return false;
-    this.groups.push(edits);
+    this.add("index loop shown as range-for", edits);
     return true;
   }
 
@@ -301,7 +310,7 @@ class Rewriter {
     const i1 = i0 + this.unit;
     const i2 = i1 + this.unit;
     const loop = `for (${param} : ${range}) {`;
-    const whole = (lines: string[]) => this.groups.push([{ start: stmt!.startIndex, end: stmt!.endIndex, text: lines.join("\n") }]);
+    const whole = (lines: string[]) => this.add(`${name} shown as a loop`, [{ start: stmt!.startIndex, end: stmt!.endIndex, text: lines.join("\n") }]);
     const typed = (fallback: string) => (declType ? `${/^auto\b/.test(declType) ? fallback : declType} ${targetName}` : targetName);
 
     if (name === "for_each") {
@@ -322,7 +331,7 @@ class Rewriter {
         for (const c of node.namedChildren as Node[]) visit(c);
       };
       visit(lambdaBody);
-      if (ok) this.groups.push(edits);
+      if (ok) this.add("for_each shown as a loop", edits);
       return;
     }
 
@@ -399,7 +408,7 @@ class Rewriter {
       const afterBrace = body.startIndex + 1;
       const rest = /^[ \t]*/.exec(this.src.slice(afterBrace))![0].length;
       const sameLine = !/[\r\n]/.test(this.src[afterBrace + rest] ?? "\n");
-      this.groups.push([
+      this.add("structured binding spelled out", [
         { start: sb.startIndex, end: sb.endIndex, text: name },
         sameLine ? { start: afterBrace, end: afterBrace + rest, text: `\n${lines}\n${inner}` } : { start: afterBrace, end: afterBrace, text: `\n${lines}` },
       ]);
@@ -440,12 +449,13 @@ class Rewriter {
       source = temp;
     }
     names.forEach((x, i) => lines.push(`${prefix} ${x} = ${access(shape, source, i)};`));
-    this.groups.push([{ start: owner.startIndex, end: owner.endIndex, text: lines.join(`\n${indent}`) }]);
+    this.add("structured binding spelled out", [{ start: owner.startIndex, end: owner.endIndex, text: lines.join(`\n${indent}`) }]);
   }
 }
 
 /** Applies edits and reports, for each output line, the input line it starts on. */
 function applyEdits(source: string, edits: Edit[]): IdiomResult {
+  const notes: Notes = new Map();
   edits.sort((a, b) => a.start - b.start || a.end - b.end);
   const lineStarts = [0];
   for (let i = 0; i < source.length; i++) if (source[i] === "\n") lineStarts.push(i + 1);
@@ -478,16 +488,18 @@ function applyEdits(source: string, edits: Edit[]): IdiomResult {
     write(source.slice(pos, e.start), pos, true);
     write(e.text, e.start, false);
     pos = e.end;
+    if (e.label) addNote(notes, lineOf(e.start), e.label);
   }
   write(source.slice(pos), pos, true);
   if (pendingLine) lineMap.push(lineOf(source.length));
-  return { text, lineMap };
+  return { text, lineMap, notes };
 }
 
 export function rewriteIdioms(source: string, rules: RuleOptions, ctx: ProjectContext, keepIterators = false): IdiomResult {
   let text = source;
   let lineMap = source.split("\n").map((_, i) => i);
-  if (!rules.rangeFor && !rules.expandAlgorithms && !rules.spellOutBindings) return { text, lineMap };
+  const notes: Notes = new Map();
+  if (!rules.rangeFor && !rules.expandAlgorithms && !rules.spellOutBindings) return { text, lineMap, notes };
   for (let pass = 0; pass < MAX_PASSES; pass++) {
     const tree = parse(text);
     let edits: Edit[];
@@ -498,8 +510,9 @@ export function rewriteIdioms(source: string, rules: RuleOptions, ctx: ProjectCo
     }
     if (edits.length === 0) break;
     const next = applyEdits(text, edits);
+    for (const [line, list] of next.notes) for (const note of list) addNote(notes, lineMap[line] ?? 0, note);
     lineMap = next.lineMap.map((l) => lineMap[l] ?? lineMap[lineMap.length - 1]);
     text = next.text;
   }
-  return { text, lineMap };
+  return { text, lineMap, notes };
 }

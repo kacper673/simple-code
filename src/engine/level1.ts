@@ -6,13 +6,15 @@
  * Every edit stays within a single line, so the output has exactly the same line
  * count as the input and line N of the output corresponds to line N of the source.
  */
-import { DEFAULT_RULES, type RuleOptions } from "./options";
+import { addNote, DEFAULT_RULES, type Notes, type RuleOptions } from "./options";
 import { parse, walk, type Node } from "./parser";
 
 interface Edit {
   start: number;
   end: number;
   text: string;
+  /** What the edit does, for the reader. */
+  label: string;
 }
 
 const KNOWN_NAMESPACES = [
@@ -61,6 +63,8 @@ export interface Decluttered {
   text: string;
   /** Zero-based lines where a rule applied but was not carried out, because the construct spans lines. */
   skippedLines: number[];
+  /** What was changed on each line. */
+  notes: Notes;
 }
 
 export interface DeclutterOptions {
@@ -100,7 +104,7 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
   });
 
   /** Delete a token together with the whitespace that separated it from its neighbour. */
-  const removeToken = (n: Node) => {
+  const removeToken = (n: Node, label = `removed ${n.text}`) => {
     let { startIndex: start, endIndex: end } = n;
     if (/[ \t]/.test(source[end] ?? "")) {
       while (/[ \t]/.test(source[end] ?? "")) end++;
@@ -110,10 +114,10 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
       // Never eat a line's indentation.
       if (s > 0 && source[s - 1] !== "\n") start = s;
     }
-    edits.push({ start, end, text: "" });
+    edits.push({ start, end, text: "", label });
   };
-  const remove = (start: number, end: number) => edits.push({ start, end, text: "" });
-  const replace = (start: number, end: number, text: string) => edits.push({ start, end, text });
+  const remove = (start: number, end: number, label: string) => edits.push({ start, end, text: "", label });
+  const replace = (start: number, end: number, text: string, label: string) => edits.push({ start, end, text, label });
 
   walk(root, (n) => {
     switch (n.type) {
@@ -129,7 +133,7 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
           // vector<Foo>::const_iterator  ->  auto
           const target = n.parent?.type === "dependent_type" ? n.parent : n;
           if (target.text.includes("\n")) skip(target);
-          else replace(target.startIndex, target.endIndex, "auto");
+          else replace(target.startIndex, target.endIndex, "auto", "iterator type shown as auto");
           return;
         }
         if (!rules.stripNamespaces) return;
@@ -137,9 +141,9 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
         const name = n.childForFieldName("name");
         if (!name) return;
         if (!scope) {
-          remove(n.startIndex, name.startIndex); // leading "::"
+          remove(n.startIndex, name.startIndex, "removed leading ::");
         } else if (scope.type === "namespace_identifier" && namespaces.has(scope.text)) {
-          remove(scope.startIndex, name.startIndex);
+          remove(scope.startIndex, name.startIndex, `removed ${scope.text}::`);
         }
         return;
       }
@@ -155,15 +159,16 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
         const first = args?.namedChild(0);
         if (!args || !first) return;
         if (n.text.includes("\n")) return skip(n);
-        remove(n.startIndex, first.startIndex);
-        replace(first.endIndex, n.endIndex, "*");
+        const pointer = `${baseName(n)}<T> shown as T*`;
+        remove(n.startIndex, first.startIndex, pointer);
+        replace(first.endIndex, n.endIndex, "*", pointer);
         return;
       }
       case "field_expression": {
         // this->x  ->  x
         const arg = n.childForFieldName("argument");
         const field = n.childForFieldName("field");
-        if (rules.dropThis && arg?.type === "this" && field) remove(n.startIndex, field.startIndex);
+        if (rules.dropThis && arg?.type === "this" && field) remove(n.startIndex, field.startIndex, "removed this->");
         return;
       }
       case "reference_declarator":
@@ -179,8 +184,9 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
           const spaceBefore = /[ \t]/.test(source[amp.startIndex - 1] ?? "");
           const spaceAfter = /[ \t]/.test(source[amp.endIndex] ?? "");
           const nextIsWord = /\w/.test(source[amp.endIndex] ?? "");
-          if (spaceBefore && spaceAfter) removeToken(amp);
-          else replace(amp.startIndex, amp.endIndex, !spaceBefore && !spaceAfter && nextIsWord ? " " : "");
+          const label = amp.type === "&&" ? "T&& shown as T" : "const T& shown as T";
+          if (spaceBefore && spaceAfter) removeToken(amp, label);
+          else replace(amp.startIndex, amp.endIndex, !spaceBefore && !spaceAfter && nextIsWord ? " " : "", label);
         }
         return;
       }
@@ -197,8 +203,8 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
           const targ = tf?.childForFieldName("arguments")?.namedChild(0);
           if (!targ || !rules.plainPointers) return;
           if (source.slice(n.startIndex, args.startIndex).includes("\n")) return skip(n);
-          replace(n.startIndex, targ.startIndex, "new ");
-          remove(targ.endIndex, args.startIndex);
+          replace(n.startIndex, targ.startIndex, "new ", `${name} shown as new`);
+          remove(targ.endIndex, args.startIndex, `${name} shown as new`);
           return;
         }
 
@@ -212,10 +218,10 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
         if ((isCast || isMove) && only) {
           if (source.slice(n.startIndex, only.startIndex).includes("\n") || source.slice(only.endIndex, n.endIndex).includes("\n")) return skip(n);
           if (SIMPLE_ARG.has(only.type)) {
-            remove(n.startIndex, only.startIndex);
-            remove(only.endIndex, n.endIndex);
+            remove(n.startIndex, only.startIndex, `removed ${name}`);
+            remove(only.endIndex, n.endIndex, `removed ${name}`);
           } else {
-            remove(n.startIndex, args.startIndex); // keep the parentheses for precedence
+            remove(n.startIndex, args.startIndex, `removed ${name}`); // keep the parentheses for precedence
           }
         }
         return;
@@ -223,15 +229,18 @@ function declutterTree(source: string, root: Node, rules: RuleOptions, extraName
       default:
         if (rules.dropSpecifiers && DROPPED_NODE_TYPES.has(n.type)) {
           if (n.text.includes("\n")) skip(n);
-          else removeToken(n);
+          else removeToken(n, `removed ${n.type.startsWith("attribute") ? "attribute" : n.type === "noexcept" ? "noexcept" : n.type === "throw_specifier" ? "throw()" : n.text}`);
         }
     }
   });
 
-  return { text: applyEdits(source, edits), skippedLines: [...skipped].sort((a, b) => a - b) };
+  const notes: Notes = new Map();
+  return { text: applyEdits(source, edits, notes), skippedLines: [...skipped].sort((a, b) => a - b), notes };
 }
 
-function applyEdits(source: string, edits: Edit[]): string {
+function applyEdits(source: string, edits: Edit[], notes: Notes): string {
+  let line = 0;
+  let counted = 0;
   // Earliest first; when two edits start together the longer one wins.
   edits.sort((a, b) => a.start - b.start || b.end - a.end);
   let out = "";
@@ -247,6 +256,8 @@ function applyEdits(source: string, edits: Edit[]): string {
     if (source.slice(e.start, e.end).includes("\n")) continue; // keep line count stable
     out += source.slice(pos, e.start) + e.text;
     pos = e.end;
+    for (; counted < e.start; counted++) if (source[counted] === "\n") line++;
+    addNote(notes, line, e.label);
     // A deleted trailing keyword must not leave "f() ;" behind.
     if (e.text === "" && /[;),]/.test(source[pos] ?? "") && /\S[ \t]+$/.test(out)) out = out.trimEnd();
   }

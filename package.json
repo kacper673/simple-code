@@ -56,6 +56,18 @@
       {
         "command": "simpleCode.nextUnsimplified",
         "title": "Simple Code: Go to Next Unsimplified Line"
+      },
+      {
+        "command": "simpleCode.simplifySelection",
+        "title": "Simple Code: Peek Simplified Selection or Function"
+      },
+      {
+        "command": "simpleCode.export",
+        "title": "Simple Code: Export Simplified View\u2026"
+      },
+      {
+        "command": "simpleCode.copy",
+        "title": "Simple Code: Copy Simplified View"
       }
     ],
     "menus": {
@@ -84,6 +96,28 @@
           "command": "simpleCode.level3",
           "when": "resourceScheme == simplecode",
           "group": "navigation@4"
+        },
+        {
+          "command": "simpleCode.export",
+          "when": "resourceScheme == simplecode",
+          "group": "1_simplecode@1"
+        },
+        {
+          "command": "simpleCode.nextUnsimplified",
+          "when": "resourceScheme == simplecode",
+          "group": "1_simplecode@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "simpleCode.simplifySelection",
+          "when": "resourceScheme != simplecode && (editorLangId == cpp || editorLangId == c)",
+          "group": "navigation@90"
+        },
+        {
+          "command": "simpleCode.copy",
+          "when": "resourceScheme == simplecode",
+          "group": "9_cutcopypaste@90"
         }
       ]
     },
@@ -93,6 +127,12 @@
         "key": "ctrl+alt+s",
         "mac": "cmd+alt+s",
         "when": "editorLangId == cpp || editorLangId == c"
+      },
+      {
+        "command": "simpleCode.simplifySelection",
+        "key": "ctrl+alt+p",
+        "mac": "cmd+alt+p",
+        "when": "editorTextFocus && resourceScheme != simplecode && (editorLangId == cpp || editorLangId == c)"
       }
     ],
     "configuration": {

@@ -84,6 +84,15 @@ export function mergeContext(into: ProjectContext, from: ProjectContext): Projec
   return into;
 }
 
+/** What was done to a line, by zero-based line number. */
+export type Notes = Map<number, string[]>;
+
+export function addNote(notes: Notes, line: number, note: string): void {
+  const list = notes.get(line);
+  if (!list) notes.set(line, [note]);
+  else if (!list.includes(note)) list.push(note);
+}
+
 export interface SimplifyOptions {
   rules?: Partial<RuleOptions>;
   /** Names collected from included headers, see `collectContext`. */

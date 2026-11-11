@@ -96,6 +96,39 @@ exports.run = async function run() {
       return active?.document.uri.scheme === "simplecode" && active.document.lineAt(active.selection.active.line).text.includes("STR(negative)");
     });
     log.push("unsimplified lines are tracked and can be jumped to");
+
+    // Hover: the original line and the rules that changed it.
+    const lineWith = (doc, text) => doc.getText().split("\n").findIndex((l) => l.includes(text));
+    const hoverText = async (doc, text) => {
+      const hovers = await vscode.commands.executeCommand("vscode.executeHoverProvider", doc.uri, new vscode.Position(lineWith(doc, text), 8));
+      return hovers.flatMap((h) => h.contents.map((c) => c.value ?? String(c))).join("\n");
+    };
+    const hover = await hoverText(inventoryView(), "for (auto& item : items_) {");
+    assert.ok(hover.includes("ItemList::const_iterator it = items_.begin()"), "hover shows the original line");
+    assert.ok(hover.includes("iterator loop shown as range-for"), "hover names the rule");
+    log.push("hover shows the original and the rules applied");
+
+    // Outline of the pseudocode view.
+    await vscode.commands.executeCommand("simpleCode.level2");
+    await waitFor("pseudocode again", () => inventoryView()?.languageId === "simplecode-pseudo");
+    const symbols = await waitFor("document symbols", async () => {
+      const found = await vscode.commands.executeCommand("vscode.executeDocumentSymbolProvider", inventoryView().uri);
+      return found?.length ? found : undefined;
+    });
+    assert.deepEqual(symbols.map((s) => s.name), ["clamp_stock", "scaled", "Inventory.add", "Inventory.total", "anyToys", "report"]);
+    log.push("the pseudocode view has an outline");
+
+    // Copy, and peek the function under the cursor.
+    await vscode.commands.executeCommand("simpleCode.copy");
+    assert.equal(await vscode.env.clipboard.readText(), inventoryView().getText());
+    const inventoryEditor = await vscode.window.showTextDocument(inventory, vscode.ViewColumn.One);
+    const inTotal = lineWith(inventory, "double sum = 0.0;");
+    inventoryEditor.selection = new vscode.Selection(inTotal, 4, inTotal, 4);
+    await vscode.commands.executeCommand("simpleCode.simplifySelection");
+    const peeked = await waitFor("peeked function", () => vscode.workspace.textDocuments.find((d) => d.uri.scheme === "simplecode" && d.uri.path.includes(" lines ")));
+    assert.ok(peeked.getText().startsWith("function Inventory.total() -> float:"), "peek shows only the function around the cursor");
+    assert.ok(!peeked.getText().includes("anyToys"));
+    log.push("copy and peek-selection work");
     log.push("PASS");
   } catch (err) {
     log.push(`FAIL: ${err.stack ?? err}`);

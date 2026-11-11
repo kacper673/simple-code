@@ -6,7 +6,7 @@ import { fileURLToPath } from "url";
 
 const require = createRequire(import.meta.url);
 const dist = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
-const { initParser, simplify, simplifyFile, collectContext } = require(join(dist, "engine.js"));
+const { initParser, simplify, simplifyFile, collectContext, pseudoSymbols, enclosingDefinition, extractLines, toMarkdown } = require(join(dist, "engine.js"));
 await initParser(dist);
 
 const l1 = (src) => simplify(src, 1).text;
@@ -260,6 +260,55 @@ check("headers: include cycles end", () => {
 });
 check("L2 follows aliases to containers but keeps other alias names", () =>
   assert.equal(l2("using Ids = std::vector<int>;\nusing Edge = std::pair<int, int>;\nvoid f() { Ids ids; std::vector<Edge> edges; }"), "type Ids = list of int\ntype Edge = (int, int)\n\nfunction f():\n    ids = empty list of int\n    edges = empty list of Edge"));
+
+// ---- editor support
+check("notes say which rules changed a line", () => {
+  const one = simplify("#define SQ(x) ((x) * (x))\nint f(const std::string& s) noexcept { return SQ(2); }\nint g();", 1);
+  assert.deepEqual(one.notes[1], ["expanded macro SQ", "removed const", "removed std::", "const T& shown as T", "removed noexcept"]);
+  assert.equal(one.notes[2], undefined);
+  const plusNotes = simplify("void f() {\n  for (auto it = v.begin(); it != v.end(); ++it) g(*it);\n}", 1.5).notes;
+  assert.deepEqual(plusNotes[1], ["iterator loop shown as range-for"]);
+  const two = simplify("void f() {\n  for (int i = 0; i < n; ++i) v.push_back(i);\n  if (m.find(k) != m.end()) std::cout << k;\n}", 2);
+  const lines = two.text.split("\n");
+  assert.deepEqual(two.notes[lines.indexOf("    for i from 0 to n - 1:")], ["counting loop shown as a range"]);
+  assert.deepEqual(two.notes[lines.indexOf("        v.append(i)")], ["push_back() shown in plain words"]);
+  assert.deepEqual(two.notes[lines.indexOf("    if k in m:")], ["find(...) compared with end() shown as in / not in"]);
+  assert.deepEqual(two.notes[lines.indexOf("        print k")], ["removed std::", "stream output shown as print"].slice(1));
+});
+check("pseudocode symbols are nested by indentation", () => {
+  const text = simplify("#define MAX 3\nenum Color { Red, Green };\nclass A : public B {\n  int n = 0;\npublic:\n  A(int x) : n(x) {}\n  ~A() {}\n  int get() const { return n; }\n  bool operator==(const A& o) const { return n == o.n; }\n};\n\nint A::twice() {\n  return n * 2;\n}\n", 2).text;
+  const symbols = pseudoSymbols(text);
+  assert.deepEqual(symbols.map((s) => `${s.kind} ${s.name}`), ["constant MAX", "enum Color", "class A", "function A.twice"]);
+  const cls = symbols[2];
+  assert.deepEqual(cls.children.map((s) => `${s.kind} ${s.name}${s.detail ? ` ${s.detail}` : ""}`), [
+    "field n int = 0", "constructor A (x: int)", "constructor ~A ()", "function get () -> int", "operator operator == (o: A) -> bool",
+  ]);
+  const lines = text.split("\n");
+  assert.equal(lines[cls.line], "class A extends B:");
+  assert.equal(lines[cls.endLine].trim(), "return n == o.n");
+  assert.equal(lines[symbols[3].endLine].trim(), "return n * 2");
+});
+check("the definition around a line is found, with its template header", () => {
+  const src = "int a;\n\ntemplate <typename T>\nT twice(T x) {\n  return x + x;\n}\n\nstruct P {\n  int f() {\n    return 1;\n  }\n};\n";
+  assert.deepEqual(enclosingDefinition(src, 4), { startLine: 2, endLine: 5 });
+  assert.deepEqual(enclosingDefinition(src, 9), { startLine: 8, endLine: 10 });
+  assert.deepEqual(enclosingDefinition(src, 7), { startLine: 7, endLine: 11 });
+  assert.equal(enclosingDefinition(src, 0), undefined);
+});
+check("part of a view can be cut out by source lines", () => {
+  const src = "struct P {\n  int f() {\n    co_await x;\n    return v.size();\n  }\n  int g();\n};\n";
+  const part = extractLines(simplify(src, 2), 1, 4);
+  assert.equal(part.text, "function f() -> int:\n    co_await x\n    return length(v)\n");
+  assert.deepEqual(part.lineMap, [1, 2, 3]);
+  assert.deepEqual(part.fallbackLines, [1]);
+  assert.deepEqual(part.notes, { 2: ["size() shown in plain words"] });
+  assert.equal(extractLines(simplify(src, 1), 5, 5).text, "int g();\n");
+});
+check("markdown export fences safely", () => {
+  const md = toMarkdown("print \"```\"\n", { title: "a.cpp", levelName: "Pseudocode", language: "text", original: "int x;\n" });
+  assert.equal(md, '# a.cpp\n\n## Pseudocode\n\n````text\nprint "```"\n````\n\n## Original\n\n```cpp\nint x;\n```\n');
+  assert.equal(toMarkdown("x\n", { title: "a.cpp", levelName: "Declutter", language: "cpp" }), "# a.cpp\n\n## Declutter\n\n```cpp\nx\n```\n");
+});
 
 console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
 process.exitCode = failed ? 1 : 0;
