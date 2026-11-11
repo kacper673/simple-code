@@ -202,10 +202,18 @@ function applyEdits(source: string, edits: Edit[]): string {
   let out = "";
   let pos = 0;
   for (const e of edits) {
-    if (e.start < pos) continue; // overlaps an edit already applied
+    if (e.start < pos) {
+      // Overlaps an edit already applied. Two neighbouring deletions may both claim the
+      // whitespace between them ("noexcept override;"): keep the part not yet deleted.
+      const sharedGap = e.text === "" && e.end > pos && /^[ \t]*$/.test(source.slice(e.start, pos));
+      if (!sharedGap) continue;
+      e.start = pos;
+    }
     if (source.slice(e.start, e.end).includes("\n")) continue; // keep line count stable
     out += source.slice(pos, e.start) + e.text;
     pos = e.end;
+    // A deleted trailing keyword must not leave "f() ;" behind.
+    if (e.text === "" && /[;),]/.test(source[pos] ?? "") && /\S[ \t]+$/.test(out)) out = out.trimEnd();
   }
   return out + source.slice(pos);
 }

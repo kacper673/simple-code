@@ -1,0 +1,32 @@
+{
+  "name": "Pseudocode (Simple Code)",
+  "scopeName": "source.simplecode-pseudo",
+  "patterns": [
+    { "name": "comment.line.double-slash", "match": "//.*$" },
+    { "name": "markup.heading", "match": "^(DATA|LOGIC)\\s*$" },
+    { "name": "string.quoted.double", "begin": "\"", "end": "\"|$", "patterns": [{ "name": "constant.character.escape", "match": "\\\\." }] },
+    { "name": "string.quoted.single", "match": "'(\\\\.|[^'\\\\])'" },
+    { "name": "constant.numeric", "match": "\\b\\d+(\\.\\d+)?([eE][+-]?\\d+)?\\b|\\b0[xX][0-9a-fA-F]+\\b" },
+    { "name": "constant.language", "match": "\\b(true|false|null|infinity|empty|nothing|default)\\b" },
+    {
+      "match": "^\\s*(function|constructor|destructor|operator)\\s+([\\w.~]+)?",
+      "captures": { "1": { "name": "storage.type.function" }, "2": { "name": "entity.name.function" } }
+    },
+    {
+      "match": "^\\s*(class|record|union|enum|type)\\s+(\\w+)",
+      "captures": { "1": { "name": "storage.type.class" }, "2": { "name": "entity.name.type" } }
+    },
+    {
+      "match": "^\\s*(field|constant|declare)\\s+(\\w+)",
+      "captures": { "1": { "name": "storage.type" }, "2": { "name": "variable.other.member" } }
+    },
+    {
+      "name": "keyword.control",
+      "match": "\\b(if|else|for each|for|while|loop forever|loop|do|return|break|continue|match|case|try|on error|raise|re-raise|go to|label)\\b"
+    },
+    { "name": "keyword.operator.word", "match": "\\b(and|or|not in|not|in|is not|is|from|down to|to|step|as|extends|of|with|each|then|start with|new|reversed)\\b" },
+    { "name": "support.function", "match": "\\b(print error|print|read|length|text)\\b" },
+    { "name": "entity.name.function", "match": "\\b[A-Za-z_]\\w*(?=\\()" },
+    { "name": "keyword.operator", "match": "->|=>|[+\\-*/%=<>!&|^~]+" }
+  ]
+}
