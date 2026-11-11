@@ -1,7 +1,7 @@
 {
   "name": "simple-code",
   "displayName": "Simple Code",
-  "description": "Read complex C++ as decluttered code, pseudocode, or an outline, side by side with the original.",
+  "description": "Read complex C++ as decluttered code, plain loops, pseudocode, or an outline, side by side with the original.",
   "version": "0.1.0",
   "publisher": "local",
   "private": true,
@@ -35,6 +35,11 @@
         "category": "Simple Code"
       },
       {
+        "command": "simpleCode.level1plus",
+        "title": "L1+",
+        "category": "Simple Code"
+      },
+      {
         "command": "simpleCode.level2",
         "title": "L2",
         "category": "Simple Code"
@@ -47,6 +52,10 @@
       {
         "command": "simpleCode.setApiKey",
         "title": "Simple Code: Set Anthropic API Key"
+      },
+      {
+        "command": "simpleCode.nextUnsimplified",
+        "title": "Simple Code: Go to Next Unsimplified Line"
       }
     ],
     "menus": {
@@ -62,14 +71,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "simpleCode.level2",
+          "command": "simpleCode.level1plus",
           "when": "resourceScheme == simplecode",
           "group": "navigation@2"
         },
         {
-          "command": "simpleCode.level3",
+          "command": "simpleCode.level2",
           "when": "resourceScheme == simplecode",
           "group": "navigation@3"
+        },
+        {
+          "command": "simpleCode.level3",
+          "when": "resourceScheme == simplecode",
+          "group": "navigation@4"
         }
       ]
     },
@@ -86,9 +100,21 @@
       "properties": {
         "simpleCode.defaultLevel": {
           "type": "number",
-          "enum": [1, 2, 3],
+          "enum": [
+            1,
+            1.5,
+            2,
+            3
+          ],
+          "enumItemLabels": [
+            "L1",
+            "L1+",
+            "L2",
+            "L3"
+          ],
           "enumDescriptions": [
             "Declutter: still C++, without the noise",
+            "Idioms: decluttered C++ with loops instead of iterator and <algorithm> idioms",
             "Pseudocode",
             "Outline written by Claude (sends the file to the Claude API)"
           ],
@@ -104,13 +130,98 @@
           "type": "string",
           "default": "claude-opus-5-5",
           "description": "Claude model used for the level 3 outline."
+        },
+        "simpleCode.markUnsimplified": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mark lines that are shown as written because no simplification rule matched them."
+        },
+        "simpleCode.followIncludes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Read the headers named by #include \"...\" so namespaces, types, aliases and macros declared there are known."
+        },
+        "simpleCode.includePaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra directories searched for #include \"...\" files, absolute or relative to the workspace folder. The including file's directory, the workspace folder and its include/ directory are always searched."
+        },
+        "simpleCode.rules.stripNamespaces": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove namespace qualifiers: std::string becomes string."
+        },
+        "simpleCode.rules.dropConst": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove const, constexpr, volatile and mutable."
+        },
+        "simpleCode.rules.dropSpecifiers": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove noexcept, override, final, explicit, inline and [[attributes]]."
+        },
+        "simpleCode.rules.simplifyReferences": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show const T& and T&& parameters as plain T."
+        },
+        "simpleCode.rules.plainPointers": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show shared_ptr<T>/unique_ptr<T> as T* and make_shared/make_unique as new."
+        },
+        "simpleCode.rules.dropCasts": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove static_cast and const_cast to non-number types."
+        },
+        "simpleCode.rules.dropMove": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove std::move, std::forward and std::as_const."
+        },
+        "simpleCode.rules.dropThis": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show this->x as x."
+        },
+        "simpleCode.rules.autoIterators": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show container<T>::iterator types as auto."
+        },
+        "simpleCode.rules.expandMacros": {
+          "type": "boolean",
+          "default": true,
+          "description": "Replace uses of simple #define macros by their definition (named constants are kept). Also applies to level 2."
+        },
+        "simpleCode.rules.rangeFor": {
+          "type": "boolean",
+          "default": true,
+          "description": "L1+: rewrite iterator and index loops as range-for loops."
+        },
+        "simpleCode.rules.expandAlgorithms": {
+          "type": "boolean",
+          "default": true,
+          "description": "L1+: rewrite for_each, any_of, all_of, none_of, count_if, find_if and transform with a lambda as plain loops. Also applies to level 2."
+        },
+        "simpleCode.rules.spellOutBindings": {
+          "type": "boolean",
+          "default": true,
+          "description": "L1+: rewrite auto [a, b] = pair as one variable per line."
         }
       }
     },
     "languages": [
       {
         "id": "simplecode-pseudo",
-        "aliases": ["Pseudocode (Simple Code)"],
+        "aliases": [
+          "Pseudocode (Simple Code)"
+        ],
         "configuration": "./syntaxes/language-configuration.json"
       }
     ],

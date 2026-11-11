@@ -8,15 +8,51 @@
  * (includes, using-directives, access specifiers, forward declarations).
  */
 import { ARITHMETIC } from "./level1";
+import { emptyContext, type ProjectContext } from "./options";
 import { parse, type Node } from "./parser";
 
 export interface Rendered {
   text: string;
   /** lineMap[i] = zero-based source line that output line i came from. */
   lineMap: number[];
+  /** Zero-based output lines that are shown as written because no rule recognised them. */
+  fallbackLines: number[];
 }
 
+interface Line {
+  text: string;
+  src: number;
+  fallback?: boolean;
+}
+
+export interface PseudocodeOptions {
+  context?: ProjectContext;
+  /** Macros that were replaced by their definition, so their `#define` need not be shown. */
+  expandedMacros?: Set<string>;
+}
+
+/** Aliases known for the file being rendered (`using Name = Type`), here and in its headers. */
+let aliases: Record<string, string> = {};
+
 const INDENT = "    ";
+
+/**
+ * Expression nodes with no rule of their own that still read fine when their parts
+ * are rendered one by one. Any other node without a rule is shown as written and the
+ * line is reported as not simplified.
+ */
+const PLAIN_NODES = new Set([
+  "assignment_expression", "subscript_expression", "subscript_argument_list", "update_expression", "argument_list",
+  "comma_expression", "sizeof_expression", "alignof_expression", "offsetof_expression", "init_declarator",
+  "parameter_list", "template_argument_list", "dependent_name", "dependent_type", "pointer_declarator",
+  "abstract_pointer_declarator", "reference_declarator", "abstract_reference_declarator", "user_defined_literal",
+  "initializer_pair", "field_designator", "subscript_designator", "placeholder_type_specifier", "decltype",
+  "qualified_identifier", "template_function", "template_type", "nested_namespace_specifier", "template_method",
+  "destructor_name", "operator_name", "string_literal", "raw_string_literal", "char_literal", "concatenated_string",
+  "condition_clause", "parameter_declaration", "optional_parameter_declaration", "array_declarator", "function_declarator",
+  "struct_specifier", "class_specifier", "enum_specifier", "type_qualifier", "sized_type_specifier", "new_declarator",
+  "parameter_pack_expansion", "delete_expression", "lambda_capture_specifier",
+]);
 
 // ---------------------------------------------------------------- types
 
@@ -44,16 +80,24 @@ function splitTopLevel(s: string): string[] {
 }
 
 /** "vector<pair<int, string>>*" -> "list of (int, string)" */
-export function humanType(raw: string): string {
+export function humanType(raw: string, depth = 0): string {
   let t = raw.replace(/\s+/g, " ").trim();
   t = t.replace(/^(struct|class|enum|typename|static|extern|const) /g, "");
   t = t.replace(/[\s*&]+$/g, "").trim();
   t = t.replace(/^.*::(?=[A-Za-z_]\w*(<|$))/, (m) => (m.includes("<") ? m : ""));
   if (t === "" || t === "auto" || t === "decltype(auto)") return "";
+  if (Object.hasOwn(aliases, t) && depth < 5) {
+    // Follow an alias when it hides a container or a basic type; otherwise its name says more.
+    const target = humanType(aliases[t], depth + 1);
+    return isContainer(target) || /^(int|float|bool|char|function)$/.test(target) ? target : t;
+  }
+  // enable_if_t<condition, R> is R; the condition is shown as a "requires" line.
+  const enabled = /^enable_if(?:_t)?\s*<(.*)>(?:::type)?$/.exec(t);
+  if (enabled) return humanType(splitTopLevel(enabled[1])[1] ?? "void", depth);
   const m = /^([A-Za-z_]\w*)\s*<(.*)>$/.exec(t);
   if (m) {
     const name = m[1];
-    const args = splitTopLevel(m[2]).map((a) => humanType(a) || a);
+    const args = splitTopLevel(m[2]).map((a) => humanType(a, depth) || a);
     if (LIST_TYPES.has(name)) return `list of ${args[0]}`;
     if (SET_TYPES.has(name)) return `set of ${args[0]}`;
     if (MAP_TYPES.has(name)) return `map of ${args[0]} to ${args[1] ?? "?"}`;
@@ -76,29 +120,109 @@ function isContainer(human: string): boolean {
   return /^(list|set|map|queue|stack|priority queue) of |^string$/.test(human);
 }
 
+// ---------------------------------------------------------------- constraints
+
+function splitOperator(s: string, op: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let cur = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "<" || ch === "(" || ch === "[") depth++;
+    else if (ch === ">" || ch === ")" || ch === "]") depth--;
+    if (depth === 0 && s.startsWith(op, i)) {
+      parts.push(cur.trim());
+      cur = "";
+      i += op.length - 1;
+    } else cur += ch;
+  }
+  parts.push(cur.trim());
+  return parts;
+}
+
+/** "is_integral_v<T> && !is_same_v<T, bool>" -> "T is integral and not (T is bool)" */
+export function humanConstraint(raw: string): string {
+  const t = raw.replace(/\s+/g, " ").replace(/\bstd::/g, "").trim();
+  const either = splitOperator(t, "||");
+  if (either.length > 1) return either.map(humanConstraint).join(" or ");
+  const both = splitOperator(t, "&&");
+  if (both.length > 1) return both.map(humanConstraint).join(" and ");
+  if (t.startsWith("(") && t.endsWith(")") && splitOperator(t, ")").length === 2) {
+    const inner = humanConstraint(t.slice(1, -1));
+    return / (and|or) /.test(inner) ? `(${inner})` : inner;
+  }
+  if (t.startsWith("!")) {
+    const inner = humanConstraint(t.slice(1));
+    if (/ (and|or) /.test(inner) || inner.startsWith("(")) return `not ${inner.startsWith("(") ? inner : `(${inner})`}`;
+    return inner.includes(" is ") ? inner.replace(" is ", " is not ") : inner.includes(" derives from ") ? inner.replace(" derives ", " does not derive ") : `not ${inner}`;
+  }
+  const m = /^([A-Za-z_]\w*)\s*<(.*)>(?:::value|\(\))?$/.exec(t);
+  if (!m) return t;
+  const name = m[1].replace(/_v$/, "");
+  const args = splitTopLevel(m[2]).map((a) => humanType(a) || a);
+  if (args.length === 2) {
+    if (name === "is_base_of") return `${args[1]} derives from ${args[0]}`;
+    if (name === "derived_from") return `${args[0]} derives from ${args[1]}`;
+    if (name === "is_same" || name === "same_as") return `${args[0]} is ${args[1]}`;
+    if (name === "is_convertible" || name === "convertible_to") return `${args[0]} converts to ${args[1]}`;
+    return `${args[0]} is ${name}<${args[1]}>`;
+  }
+  if (args.length !== 1) return t;
+  return `${args[0]} is ${name.startsWith("is_") ? name.slice(3).replace(/_/g, " ") : name.replace(/_/g, " ")}`;
+}
+
+const ENABLE_IF = /^(?:typename )?enable_if(?:_t)?\s*<(.*)>(?:::type)?$/;
+
+/** The condition inside `enable_if_t<condition, ...>`, or "" for any other type. */
+function enableIfCondition(typeText: string): string {
+  const m = ENABLE_IF.exec(typeText.replace(/\s+/g, " ").replace(/\bstd::/g, "").trim());
+  return m ? splitTopLevel(m[1])[0] ?? "" : "";
+}
+
 // ---------------------------------------------------------------- renderer
 
 class Renderer {
-  private lines: { text: string; src: number }[] = [];
+  private lines: Line[] = [];
+  /** "for any type T" lines waiting for the declaration they belong to. */
+  private pending: { texts: string[]; src: number } | null = null;
+  /** An expression rendered since the last emitted line had no rule. */
+  private unknown = false;
 
-  constructor(private readonly src: string) {}
+  constructor(
+    private readonly src: string,
+    private readonly ctx: ProjectContext,
+    private readonly expandedMacros: Set<string>,
+  ) {}
 
   render(root: Node): Rendered {
     this.items(root.namedChildren as Node[], 0, true);
     // Collapse runs of blank lines and trim the ends.
-    const out: { text: string; src: number }[] = [];
+    const out: Line[] = [];
     for (const l of this.lines) {
       if (l.text === "" && (out.length === 0 || out[out.length - 1].text === "")) continue;
       out.push(l);
     }
     while (out.length && out[out.length - 1].text === "") out.pop();
-    return { text: out.map((l) => l.text).join("\n") + "\n", lineMap: out.map((l) => l.src) };
+    return {
+      text: out.map((l) => l.text).join("\n") + "\n",
+      lineMap: out.map((l) => l.src),
+      fallbackLines: out.flatMap((l, i) => (l.fallback ? [i] : [])),
+    };
   }
 
   // -- emit helpers
 
+  private flushPending(indent: number): void {
+    if (!this.pending) return;
+    const { texts, src } = this.pending;
+    this.pending = null;
+    for (const text of texts) this.lines.push({ text: INDENT.repeat(indent) + text, src });
+  }
+
   private emit(indent: number, text: string, node: Node): void {
-    this.lines.push({ text: INDENT.repeat(indent) + text, src: node.startPosition.row });
+    this.flushPending(indent);
+    this.lines.push({ text: INDENT.repeat(indent) + text, src: node.startPosition.row, fallback: this.unknown || undefined });
+    this.unknown = false;
   }
 
   private blank(node: Node, atEnd = false): void {
@@ -111,15 +235,18 @@ class Renderer {
     this.lines = [];
     fn();
     const got = this.lines.map((l) => l.text.trim()).filter(Boolean);
+    if (this.lines.some((l) => l.fallback)) this.unknown = true; // carried to the line the captured text ends up on
     this.lines = saved;
     return got;
   }
 
+  /** Shows a construct no rule recognised exactly as written, and marks it as such. */
   private raw(indent: number, node: Node): void {
+    this.flushPending(indent);
     const lines = node.text.split(/\r?\n/);
     lines.forEach((l, i) => {
       const t = l.trim().replace(/;$/, "");
-      if (t) this.lines.push({ text: INDENT.repeat(indent) + t, src: node.startPosition.row + i });
+      if (t) this.lines.push({ text: INDENT.repeat(indent) + t, src: node.startPosition.row + i, fallback: true });
     });
   }
 
@@ -147,7 +274,7 @@ class Renderer {
       case "preproc_def": {
         const name = n.childForFieldName("name")?.text;
         const value = n.childForFieldName("value")?.text.trim();
-        if (name && value) this.emit(indent, `constant ${name} = ${value}`, n);
+        if (name && value && !this.expandedMacros.has(name)) this.emit(indent, `constant ${name} = ${value}`, n);
         return;
       }
       case "preproc_ifdef":
@@ -167,7 +294,17 @@ class Renderer {
       }
       case "template_declaration": {
         const inner = n.namedChildren[n.namedChildCount - 1];
-        if (inner) this.item(inner, indent, spaced);
+        if (!inner) return;
+        const header = this.templateHeader(n, inner);
+        if (inner.type === "function_definition" && spaced) this.blank(n);
+        this.pending = header.length ? { texts: header, src: n.startPosition.row } : null;
+        this.item(inner, indent, spaced);
+        this.pending = null; // the declaration produced no line (for example a forward declaration)
+        return;
+      }
+      case "concept_definition": {
+        const value = n.namedChild(1);
+        this.emit(indent, `concept ${n.childForFieldName("name")?.text ?? "?"} = ${value ? humanConstraint(value.text) : "?"}`, n);
         return;
       }
       case "class_specifier":
@@ -202,6 +339,76 @@ class Renderer {
     }
   }
 
+  /**
+   * `template<typename T, int N> requires C<T>` as plain words:
+   *   for any type T, value N: int
+   *   requires T is C
+   */
+  private templateHeader(n: Node, inner: Node): string[] {
+    const list = n.childForFieldName("parameters");
+    const parts: string[] = [];
+    const constraints: string[] = [];
+    for (const p of list ? (list.namedChildren as Node[]) : []) {
+      const name = (p.namedChildren as Node[]).find((c) => c.type === "type_identifier" || c.type === "identifier")?.text;
+      switch (p.type) {
+        case "type_parameter_declaration":
+          if (name) parts.push(`type ${name}`);
+          break;
+        case "variadic_type_parameter_declaration":
+          if (name) parts.push(`types ${name}...`);
+          break;
+        case "optional_type_parameter_declaration": {
+          const def = p.childForFieldName("default_type");
+          const condition = def ? enableIfCondition(def.text) : "";
+          if (condition) constraints.push(humanConstraint(condition));
+          else if (p.childForFieldName("name")) parts.push(`type ${p.childForFieldName("name")!.text}${def ? ` (default ${humanType(def.text) || def.text})` : ""}`);
+          break;
+        }
+        case "parameter_declaration":
+        case "optional_parameter_declaration": {
+          const type = p.childForFieldName("type");
+          const decl = p.childForFieldName("declarator");
+          const condition = type ? enableIfCondition(type.text) : "";
+          if (condition) {
+            constraints.push(humanConstraint(condition)); // enable_if_t<...> = 0
+          } else if (type && decl && (type.type === "type_identifier" || type.type === "template_type") && !Object.hasOwn(this.ctx.types, type.text) && !Object.hasOwn(aliases, type.text)) {
+            // template<std::integral T>: a type that must satisfy a concept
+            parts.push(`type ${decl.text}`);
+            const args = /^(\w+)\s*<(.*)>$/.exec(type.text);
+            constraints.push(args ? `${decl.text} is ${args[1]}<${args[2]}>` : `${decl.text} is ${type.text.replace(/_/g, " ")}`);
+          } else if (type && decl) {
+            const def = p.childForFieldName("default_value");
+            parts.push(`value ${this.declName(decl)}: ${humanType(type.text) || type.text}${def ? ` (default ${def.text})` : ""}`);
+          }
+          break;
+        }
+        case "template_template_parameter_declaration":
+          parts.push(`template ${p.text.replace(/^.*\s/s, "")}`);
+          break;
+      }
+    }
+    for (const c of (n.namedChildren as Node[]).filter((x) => x.type === "requires_clause")) {
+      const value = c.namedChild(0);
+      if (value) constraints.push(humanConstraint(value.text));
+    }
+    if (inner.type === "function_definition" || inner.type === "declaration") {
+      const type = inner.childForFieldName("type");
+      const condition = type ? enableIfCondition(type.text) : "";
+      if (condition) constraints.push(humanConstraint(condition));
+    }
+    const out: string[] = [];
+    if (parts.length) out.push(`for any ${parts.join(", ")}`);
+    else if (list && constraints.length === 0) out.push("special case for these types");
+    if (constraints.length) out.push(`requires ${constraints.join(" and ")}`);
+    return out;
+  }
+
+  /** A `requires` clause written after a function's parameter list. */
+  private trailingRequires(fn: Node, indent: number, owner: Node): void {
+    const clause = (fn.namedChildren as Node[]).find((c) => c.type === "requires_clause")?.namedChild(0);
+    if (clause) this.emit(indent, `requires ${humanConstraint(clause.text)}`, owner);
+  }
+
   private comment(n: Node, indent: number): void {
     const text = n.text;
     if (/^\/[\/*]\s*(end\s+(of\s+)?)?namespace\b/.test(text)) return; // "} // namespace foo" closers
@@ -209,7 +416,9 @@ class Renderer {
     const body = text.replace(/^\/\*+/, "").replace(/\*+\/$/, "");
     body.split(/\r?\n/).forEach((l, i) => {
       const t = l.replace(/^\s*\*?\s?/, "").trimEnd();
-      if (t) this.lines.push({ text: `${INDENT.repeat(indent)}// ${t}`, src: n.startPosition.row + i });
+      if (!t) return;
+      this.flushPending(indent);
+      this.lines.push({ text: `${INDENT.repeat(indent)}// ${t}`, src: n.startPosition.row + i });
     });
   }
 
@@ -324,6 +533,7 @@ class Renderer {
     if (!fn) return this.raw(indent, n);
     const children = n.namedChildren as Node[];
     if (children.some((c) => c.type === "delete_method_clause")) return;
+    this.trailingRequires(fn, indent, n);
     const sig = this.signature(fn, n.childForFieldName("type"), n);
     if (children.some((c) => c.type === "default_method_clause" || c.type === "pure_virtual_clause")) {
       return this.emit(indent, `${sig}  (default behaviour)`, n);
@@ -664,7 +874,7 @@ class Renderer {
       if (this.findFunctionDeclarator(d)) {
         const fn = this.findFunctionDeclarator(d)!;
         // `Foo f(a, b);` parses as a function prototype when arguments look like types; show prototypes only at file/class scope.
-        if (n.parent?.type === "translation_unit" || n.parent?.type === "declaration_list" || n.parent?.type === "field_declaration_list") {
+        if (["translation_unit", "declaration_list", "field_declaration_list", "template_declaration"].includes(n.parent?.type ?? "")) {
           out.push(this.signature(fn, type, null));
         } else {
           out.push(`${this.declName(d)} = new ${human}(${this.params(fn.childForFieldName("parameters"))})`);
@@ -681,7 +891,7 @@ class Renderer {
         out.push(`${name} = list of ${human}${size ? ` with ${this.ex(size)} items` : ""}`);
       } else if (isContainer(human)) {
         out.push(`${name} = empty ${human}`);
-      } else if (human && !/^(int|float|bool|char)$/.test(human) && d.type === "identifier") {
+      } else if (human && !/^(int|float|bool|char)$/.test(human) && d.type === "identifier" && this.ctx.types[human] !== "enum") {
         out.push(`${name} = new ${human}()`);
       } else {
         out.push(`declare ${name}${human ? `: ${human}` : ""}`);
@@ -855,6 +1065,8 @@ class Renderer {
       }
       case "lambda_expression":
         return this.lambda(n);
+      case "sizeof_expression":
+        return n.text.replace(/\s+/g, " "); // keep the parentheses: sizeof(x)
       case "condition_clause":
         return this.unparen(this.gen(n));
       case "string_literal":
@@ -868,6 +1080,7 @@ class Renderer {
       case "||":
         return "or";
       default:
+        if (n.childCount > 0 && n.isNamed && !PLAIN_NODES.has(n.type)) this.unknown = true;
         return this.gen(n);
     }
   }
@@ -1008,7 +1221,14 @@ class Renderer {
   }
 }
 
-export function toPseudocode(declutteredSource: string): Rendered {
+export function toPseudocode(declutteredSource: string, options: PseudocodeOptions = {}): Rendered {
+  const ctx = options.context ?? emptyContext();
   const tree = parse(declutteredSource);
-  return new Renderer(declutteredSource).render(tree.rootNode);
+  aliases = ctx.aliases;
+  try {
+    return new Renderer(declutteredSource, ctx, options.expandedMacros ?? new Set()).render(tree.rootNode);
+  } finally {
+    aliases = {};
+    tree.delete();
+  }
 }

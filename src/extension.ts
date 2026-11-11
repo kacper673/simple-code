@@ -1,13 +1,14 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import Anthropic from "@anthropic-ai/sdk";
-import { initParser, simplify, type Level } from "./engine";
+import { collectContext, DEFAULT_RULES, fsIncludeHost, initParser, RULE_NAMES, simplify, type Level, type ProjectContext, type RuleOptions } from "./engine";
 import { generateOutline, OutlineRefused } from "./outline";
 
 const SCHEME = "simplecode";
 const SECRET_KEY = "simpleCode.anthropicApiKey";
 const LEVEL_NAMES: Record<Level, string> = {
   1: "Declutter",
+  1.5: "Idioms",
   2: "Pseudocode",
   3: "Outline (AI)",
 };
@@ -18,6 +19,10 @@ interface View {
   text: string;
   /** lineMap[i] = source line shown by line i of the simplified view. */
   lineMap: number[];
+  /** Lines of the simplified view that are shown as written. */
+  fallbackLines: number[];
+  /** Headers whose declarations were used for the current text. */
+  headers: string[];
   /** Outline cache, valid while the source text is unchanged. */
   outline?: { sourceText: string; text: string; lineMap: number[] };
 }
@@ -26,6 +31,7 @@ const views = new Map<string, View>();
 const changed = new vscode.EventEmitter<vscode.Uri>();
 let status: vscode.StatusBarItem;
 let highlight: vscode.TextEditorDecorationType;
+let unsimplified: vscode.TextEditorDecorationType;
 let secrets: vscode.SecretStorage;
 
 function viewUriFor(source: vscode.Uri): vscode.Uri {
@@ -62,6 +68,70 @@ function viewForEditor(editor: vscode.TextEditor | undefined): { view: View; uri
   return view && { view, uri: viewUri, isSource: true };
 }
 
+function levelLabel(level: Level): string {
+  return level === 1.5 ? "L1+" : `L${level}`;
+}
+
+function toLevel(value: unknown): Level {
+  return value === 1 || value === 1.5 || value === 3 ? value : 2;
+}
+
+function rules(): RuleOptions {
+  const out = { ...DEFAULT_RULES };
+  for (const name of RULE_NAMES) out[name] = config().get<boolean>(`rules.${name}`, DEFAULT_RULES[name]);
+  return out;
+}
+
+/** Names declared in the headers the source includes, or undefined when headers are not followed. */
+function projectContext(doc: vscode.TextDocument): ProjectContext | undefined {
+  if (doc.uri.scheme !== "file" || !config().get<boolean>("followIncludes", true)) return undefined;
+  const folder = vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.fsPath;
+  const dirs = config()
+    .get<string[]>("includePaths", [])
+    .map((p) => (path.isAbsolute(p) || !folder ? p : path.join(folder, p)));
+  if (folder) dirs.push(folder, path.join(folder, "include"));
+  // Prefer what is open in an editor, so unsaved header edits count.
+  const open = (file: string) => vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath === file)?.getText();
+  try {
+    return collectContext(doc.getText(), doc.uri.fsPath, fsIncludeHost(dirs, open));
+  } catch {
+    return undefined; // headers are a bonus; never fail the view because of one
+  }
+}
+
+/** Marks the lines of a simplified view that no rule could simplify. */
+function markUnsimplified(viewUri: vscode.Uri): void {
+  const view = views.get(viewUri.toString());
+  if (!view) return;
+  const show = config().get<boolean>("markUnsimplified", true) && view.level !== 3;
+  for (const editor of vscode.window.visibleTextEditors) {
+    if (editor.document.uri.toString() !== viewUri.toString()) continue;
+    const last = editor.document.lineCount - 1;
+    const ranges = show ? view.fallbackLines.filter((l) => l <= last).map((l) => new vscode.Range(l, 0, l, 0)) : [];
+    editor.setDecorations(unsimplified, ranges);
+  }
+}
+
+async function nextUnsimplified(): Promise<void> {
+  const target = viewForEditor(vscode.window.activeTextEditor);
+  if (!target) return;
+  const lines = target.view.fallbackLines;
+  if (lines.length === 0) {
+    void vscode.window.showInformationMessage("Simple Code: every line of this view was simplified by a rule.");
+    return;
+  }
+  const editor = findEditor(target.uri);
+  if (!editor) return;
+  const from = target.isSource ? viewLineFor(target.view, editor.selection.active.line) : editor.selection.active.line;
+  // Skip the rest of the block the cursor is in, then wrap around.
+  let current = from;
+  while (lines.includes(current + 1) && lines.includes(current)) current++;
+  const line = lines.find((l) => l > current) ?? lines[0];
+  const shown = await vscode.window.showTextDocument(editor.document, { viewColumn: editor.viewColumn, preserveFocus: false });
+  shown.selection = new vscode.Selection(line, 0, line, 0);
+  shown.revealRange(new vscode.Range(line, 0, line, 0), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+}
+
 // ---------------------------------------------------------------- rendering
 
 async function render(viewUri: vscode.Uri, level: Level): Promise<void> {
@@ -75,11 +145,15 @@ async function render(viewUri: vscode.Uri, level: Level): Promise<void> {
     if (!result) return; // cancelled or failed; keep what is shown
     view.text = `// AI-written outline. It describes intent and may be wrong; check levels 1-2 for the exact logic.\n\n${result.text}`;
     view.lineMap = [0, 0, ...result.lineMap];
+    view.fallbackLines = [];
   } else {
     try {
-      const result = simplify(sourceText, level);
+      const context = projectContext(sourceDoc);
+      const result = simplify(sourceText, level, { rules: rules(), context });
       view.text = result.text;
       view.lineMap = result.lineMap;
+      view.fallbackLines = result.fallbackLines;
+      view.headers = context?.files ?? [];
     } catch (err) {
       void vscode.window.showErrorMessage(`Simple Code could not simplify this file: ${(err as Error).message}`);
       return;
@@ -89,8 +163,9 @@ async function render(viewUri: vscode.Uri, level: Level): Promise<void> {
   changed.fire(viewUri);
 
   const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === viewUri.toString());
-  const language = level === 1 ? "cpp" : "simplecode-pseudo";
+  const language = level === 1 || level === 1.5 ? "cpp" : "simplecode-pseudo";
   if (doc && doc.languageId !== language) await vscode.languages.setTextDocumentLanguage(doc, language);
+  markUnsimplified(viewUri);
   updateStatus();
 }
 
@@ -160,10 +235,9 @@ async function openView(): Promise<void> {
   const viewUri = viewUriFor(source);
   const key = viewUri.toString();
   if (!views.has(key)) {
-    views.set(key, { source, level: 2, text: "", lineMap: [] });
+    views.set(key, { source, level: 2, text: "", lineMap: [], fallbackLines: [], headers: [] });
   }
-  const wanted = config().get<number>("defaultLevel", 2);
-  const level: Level = wanted === 1 || wanted === 3 ? wanted : 2;
+  const level = toLevel(config().get<number>("defaultLevel", 2));
   // Open with a deterministic level first so the panel never sits empty waiting on the network.
   await render(viewUri, level === 3 ? 2 : level);
   const doc = await vscode.workspace.openTextDocument(viewUri);
@@ -181,14 +255,15 @@ async function setLevel(level?: Level): Promise<void> {
   }
   if (!level) {
     const pick = await vscode.window.showQuickPick(
-      ([1, 2, 3] as Level[]).map((l) => ({
-        label: `Level ${l}: ${LEVEL_NAMES[l]}`,
+      ([1, 1.5, 2, 3] as Level[]).map((l, i) => ({
+        label: `${levelLabel(l)}: ${LEVEL_NAMES[l]}`,
         description: l === target.view.level ? "current" : undefined,
         detail: [
           "Still C++, minus namespaces, const, casts and smart-pointer noise. Lines match the original one to one.",
+          "Decluttered C++ with library idioms written out: range-for loops, plain loops instead of <algorithm> calls with lambdas.",
           "Indentation-based pseudocode: for each, plain container operations, no pointers or type plumbing.",
           "What each function is for and how its algorithm works, written by Claude. Sends the file to the Claude API.",
-        ][l - 1],
+        ][i],
         level: l,
       })),
       { title: "Simplification level" },
@@ -260,8 +335,13 @@ function syncCursor(moved: vscode.TextEditor): void {
 function updateStatus(): void {
   const target = viewForEditor(vscode.window.activeTextEditor);
   if (!target) return status.hide();
-  status.text = `$(wand) Simple Code: L${target.view.level}`;
-  status.tooltip = `${LEVEL_NAMES[target.view.level]} — click to change level`;
+  const { view } = target;
+  const marked = view.level === 3 ? 0 : view.fallbackLines.length;
+  status.text = `$(wand) Simple Code: ${levelLabel(view.level)}${marked ? ` · ${marked} as written` : ""}`;
+  const notes = [`${LEVEL_NAMES[view.level]} — click to change level`];
+  if (marked) notes.push(`${marked} line${marked === 1 ? " is" : "s are"} shown as written because no rule matched (run “Simple Code: Go to Next Unsimplified Line”).`);
+  if (view.level !== 3 && view.headers.length) notes.push(`Names read from ${view.headers.length} included header${view.headers.length === 1 ? "" : "s"}: ${view.headers.map((h) => path.basename(h)).join(", ")}`);
+  status.tooltip = notes.join("\n");
   status.show();
 }
 
@@ -276,6 +356,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     backgroundColor: new vscode.ThemeColor("editor.rangeHighlightBackground"),
     overviewRulerColor: new vscode.ThemeColor("editorOverviewRuler.rangeHighlightForeground"),
   });
+  unsimplified = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    borderStyle: "solid",
+    borderWidth: "0 0 0 2px",
+    borderColor: new vscode.ThemeColor("editorWarning.foreground"),
+    backgroundColor: new vscode.ThemeColor("diffEditor.unchangedCodeBackground"),
+    overviewRulerColor: new vscode.ThemeColor("editorWarning.foreground"),
+    overviewRulerLane: vscode.OverviewRulerLane.Left,
+  });
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   status.command = "simpleCode.setLevel";
 
@@ -285,6 +374,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     changed,
     status,
     highlight,
+    unsimplified,
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, {
       onDidChange: changed.event,
       provideTextDocumentContent: (uri) => views.get(uri.toString())?.text ?? "",
@@ -292,7 +382,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("simpleCode.open", openView),
     vscode.commands.registerCommand("simpleCode.setLevel", () => setLevel()),
     vscode.commands.registerCommand("simpleCode.level1", () => setLevel(1)),
+    vscode.commands.registerCommand("simpleCode.level1plus", () => setLevel(1.5)),
     vscode.commands.registerCommand("simpleCode.level2", () => setLevel(2)),
+    vscode.commands.registerCommand("simpleCode.nextUnsimplified", nextUnsimplified),
+    vscode.window.onDidChangeVisibleTextEditors(() => {
+      for (const key of views.keys()) markUnsimplified(vscode.Uri.parse(key));
+    }),
+    // Rule switches and include paths change what levels 1-2 show.
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!e.affectsConfiguration("simpleCode")) return;
+      for (const [key, view] of views) if (view.level !== 3) void render(vscode.Uri.parse(key), view.level);
+    }),
+    // A saved header can change what is known about the files that include it.
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      for (const [key, view] of views) {
+        if (view.level !== 3 && view.headers.includes(doc.uri.fsPath)) void render(vscode.Uri.parse(key), view.level);
+      }
+    }),
     vscode.commands.registerCommand("simpleCode.level3", () => setLevel(3)),
     vscode.commands.registerCommand("simpleCode.setApiKey", async () => {
       if (await setApiKey()) void vscode.window.showInformationMessage("Simple Code: API key saved.");
@@ -302,6 +408,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.window.onDidChangeActiveTextEditor(updateStatus),
     // Keep levels 1-2 live while the source is edited. The outline is only refreshed on request.
     vscode.workspace.onDidChangeTextDocument((e) => {
+      if (e.document.uri.scheme === SCHEME) return markUnsimplified(e.document.uri); // new text has arrived
       const viewUri = viewUriFor(e.document.uri);
       const key = viewUri.toString();
       const view = views.get(key);

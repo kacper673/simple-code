@@ -6,6 +6,7 @@
  * Every edit stays within a single line, so the output has exactly the same line
  * count as the input and line N of the output corresponds to line N of the source.
  */
+import { DEFAULT_RULES, type RuleOptions } from "./options";
 import { parse, walk, type Node } from "./parser";
 
 interface Edit {
@@ -56,12 +57,37 @@ function isStdQualified(node: Node | null): boolean {
   return node?.type === "qualified_identifier" && node.childForFieldName("scope")?.text === "std";
 }
 
-export function declutter(source: string): string {
-  const tree = parse(source);
-  const root = tree.rootNode;
-  const edits: Edit[] = [];
+export interface Decluttered {
+  text: string;
+  /** Zero-based lines where a rule applied but was not carried out, because the construct spans lines. */
+  skippedLines: number[];
+}
 
-  const namespaces = new Set(KNOWN_NAMESPACES);
+export interface DeclutterOptions {
+  rules?: RuleOptions;
+  /** Namespaces declared in other files. */
+  namespaces?: string[];
+}
+
+export function declutter(source: string, options: DeclutterOptions = {}): Decluttered {
+  const rules = options.rules ?? DEFAULT_RULES;
+  const tree = parse(source);
+  try {
+    return declutterTree(source, tree.rootNode, rules, options.namespaces ?? []);
+  } finally {
+    tree.delete();
+  }
+}
+
+function declutterTree(source: string, root: Node, rules: RuleOptions, extraNamespaces: string[]): Decluttered {
+  const edits: Edit[] = [];
+  const skipped = new Set<number>();
+  /** A rule matched `n` but cannot rewrite it without changing the line count. */
+  const skip = (n: Node) => {
+    for (let row = n.startPosition.row; row <= n.endPosition.row; row++) skipped.add(row);
+  };
+
+  const namespaces = new Set([...KNOWN_NAMESPACES, ...extraNamespaces]);
   const usesStd = /\busing\s+namespace\s+std\b/.test(source);
   walk(root, (n) => {
     if (n.type === "namespace_definition") {
@@ -92,19 +118,21 @@ export function declutter(source: string): string {
   walk(root, (n) => {
     switch (n.type) {
       case "type_qualifier":
-        if (DROPPED_QUALIFIERS.has(n.text)) removeToken(n);
+        if (rules.dropConst && DROPPED_QUALIFIERS.has(n.text)) removeToken(n);
         return;
       case "storage_class_specifier":
-        if (DROPPED_STORAGE.has(n.text)) removeToken(n);
+        if (rules.dropSpecifiers && DROPPED_STORAGE.has(n.text)) removeToken(n);
         return;
       case "qualified_identifier": {
         const outermost = n.parent?.type !== "qualified_identifier";
-        if (outermost && /::(const_)?(reverse_)?iterator$/.test(n.text) && !n.text.includes("\n")) {
+        if (rules.autoIterators && outermost && /::(const_)?(reverse_)?iterator$/.test(n.text)) {
           // vector<Foo>::const_iterator  ->  auto
           const target = n.parent?.type === "dependent_type" ? n.parent : n;
-          replace(target.startIndex, target.endIndex, "auto");
+          if (target.text.includes("\n")) skip(target);
+          else replace(target.startIndex, target.endIndex, "auto");
           return;
         }
+        if (!rules.stripNamespaces) return;
         const scope = n.childForFieldName("scope");
         const name = n.childForFieldName("name");
         if (!name) return;
@@ -117,15 +145,16 @@ export function declutter(source: string): string {
       }
       case "dependent_type": {
         const kw = n.child(0);
-        if (kw?.type === "typename") removeToken(kw);
+        if (rules.dropSpecifiers && kw?.type === "typename") removeToken(kw);
         return;
       }
       case "template_type": {
         // shared_ptr<Foo>  ->  Foo*
-        if (!SMART_POINTERS.has(baseName(n))) return;
+        if (!rules.plainPointers || !SMART_POINTERS.has(baseName(n))) return;
         const args = n.childForFieldName("arguments");
         const first = args?.namedChild(0);
-        if (!args || !first || n.text.includes("\n")) return;
+        if (!args || !first) return;
+        if (n.text.includes("\n")) return skip(n);
         remove(n.startIndex, first.startIndex);
         replace(first.endIndex, n.endIndex, "*");
         return;
@@ -134,13 +163,13 @@ export function declutter(source: string): string {
         // this->x  ->  x
         const arg = n.childForFieldName("argument");
         const field = n.childForFieldName("field");
-        if (arg?.type === "this" && field) remove(n.startIndex, field.startIndex);
+        if (rules.dropThis && arg?.type === "this" && field) remove(n.startIndex, field.startIndex);
         return;
       }
       case "reference_declarator":
       case "abstract_reference_declarator": {
         const amp = n.child(0);
-        if (!amp) return;
+        if (!amp || !rules.simplifyReferences) return;
         let owner: Node | null = n.parent;
         while (owner && !REF_OWNERS.has(owner.type)) owner = owner.parent;
         const isConst = !!owner?.children.some((c) => c?.type === "type_qualifier" && c.text === "const");
@@ -166,7 +195,8 @@ export function declutter(source: string): string {
           // make_shared<Foo>(a, b)  ->  new Foo(a, b)
           const tf = fn.type === "qualified_identifier" ? fn.childForFieldName("name") : fn;
           const targ = tf?.childForFieldName("arguments")?.namedChild(0);
-          if (!targ) return;
+          if (!targ || !rules.plainPointers) return;
+          if (source.slice(n.startIndex, args.startIndex).includes("\n")) return skip(n);
           replace(n.startIndex, targ.startIndex, "new ");
           remove(targ.endIndex, args.startIndex);
           return;
@@ -174,11 +204,13 @@ export function declutter(source: string): string {
 
         // A cast to a number type changes the value (3.7 -> 3), so it is logic and stays.
         const castTarget = fn.type === "template_function" ? fn.childForFieldName("arguments")?.namedChild(0)?.text ?? "" : "";
-        const isCast = fn.type === "template_function" && VALUE_CASTS.has(name) && !ARITHMETIC.test(castTarget.trim());
+        const isCast = rules.dropCasts && fn.type === "template_function" && VALUE_CASTS.has(name) && !ARITHMETIC.test(castTarget.trim());
         const isMove =
+          rules.dropMove &&
           (name === "move" || name === "forward" || name === "as_const") &&
           (isStdQualified(fn) || (usesStd && fn.type !== "field_expression"));
         if ((isCast || isMove) && only) {
+          if (source.slice(n.startIndex, only.startIndex).includes("\n") || source.slice(only.endIndex, n.endIndex).includes("\n")) return skip(n);
           if (SIMPLE_ARG.has(only.type)) {
             remove(n.startIndex, only.startIndex);
             remove(only.endIndex, n.endIndex);
@@ -189,11 +221,14 @@ export function declutter(source: string): string {
         return;
       }
       default:
-        if (DROPPED_NODE_TYPES.has(n.type) && !n.text.includes("\n")) removeToken(n);
+        if (rules.dropSpecifiers && DROPPED_NODE_TYPES.has(n.type)) {
+          if (n.text.includes("\n")) skip(n);
+          else removeToken(n);
+        }
     }
   });
 
-  return applyEdits(source, edits);
+  return { text: applyEdits(source, edits), skippedLines: [...skipped].sort((a, b) => a - b) };
 }
 
 function applyEdits(source: string, edits: Edit[]): string {
