@@ -2,6 +2,34 @@
 
 A VS Code extension that shows complex C++ in a simpler form, side by side with the original. The original file is never modified.
 
+## Features
+
+All screenshots are of the extension running in VS Code on the files in [`samples/`](samples).
+
+**Pseudocode (level 2).** `std::vector<std::string>` becomes `list of string`, `while (!frontier.empty())` becomes `while frontier is not empty`, structured bindings become tuples. The view scrolls with the original.
+
+![Level 2: pseudocode](docs/images/01-pseudocode.png)
+
+**Declutter (level 1).** Still C++ and line for line with the original, but without `std::`, `const`, `const&` and `std::make_pair` noise.
+
+![Level 1: decluttered C++](docs/images/02-declutter.png)
+
+**Idioms (level 1+).** Iterator loops become range-for, `std::any_of` with a lambda becomes a plain loop, `auto [pos, inserted] = ...insert(...)` is spelled out one variable per line. Types and macros come from the included `inventory.h`.
+
+![Level 1+: idioms written out](docs/images/03-idioms.png)
+
+**Hover for the original.** Hovering a simplified line shows the source line it came from and the rules that changed it.
+
+![Hover shows the original line and the rules applied](docs/images/04-hover.png)
+
+**Lines shown as written.** Lines no rule could simplify (here a `#`-stringizing macro) get a coloured bar, are counted in the status bar (`L2 · 1 as written`), and can be jumped to.
+
+![A line shown as written, marked in the gutter](docs/images/05-unsimplified.png)
+
+**Peek a function.** `Ctrl+Alt+P` simplifies the selection, or the function around the cursor, in a peek window without opening the side view.
+
+![Peek of the function under the cursor](docs/images/06-peek.png)
+
 ## Levels
 
 | Level | What you see | How it is produced |
@@ -72,6 +100,10 @@ Each rule can be switched off on its own, for example to keep `const` visible:
 | `spellOutBindings` | `auto [a, b] = pair` to one variable per line | 1+ |
 
 Level 2 always starts from fully decluttered code, so apart from the two rules marked above the switches do not change it.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
 
 ## Development
 

@@ -7,3 +7,4 @@ samples/
 esbuild.mjs
 tsconfig.json
 dist/engine.js
+docs/
